@@ -52,9 +52,11 @@
 // with three stages built by ktdf::StageFactory (see ReductionUtils.h).  It is
 // marked modulo(size: 1): each chunk reads the partial result the previous one
 // stored, so chunk iterations must not overlap.
-// The reduction body must be a single associative and commutative op over the
-// input element and the accumulator, since chunks are merged by reapplying it;
-// any other body is rejected.
+// The reduction body must accumulate with an associative and commutative
+// combiner over the accumulator and an expression of the inputs, such as
+// acc + x * x or the max of abs values of an absmax.  Chunks are merged by that
+// combiner alone (ktdf::buildReductionMergeBody), since each chunk's result
+// has had the rest of the body applied already; any other body is rejected.
 // First-vs-rest accumulation behaviour is selected at runtime via
 // %condition = AND(iv_j == 0 for all active chunk loop IVs):
 //
@@ -66,9 +68,10 @@
 //                  linalg.generic into tensor.empty.  Then branches on
 //                  condition:
 //                    then (first iter): yield first generic result.
-//                    else (later iters): read fifo_partial, run a second
-//                      linalg.generic(input=partial, output=first result),
-//                      yield second generic result.
+//                    else (later iters): read fifo_partial, merge it into
+//                      the first result with a second linalg.generic
+//                      (input=partial, output=first result) whose body is
+//                      the combiner alone, yield its result.
 //                  The conditional result is written to fifo_out.
 //   Store stage  : unconditionally writes fifo_out back to the local memory
 //                  output buffer.
@@ -130,44 +133,6 @@ static linalg::GenericOp findReductionGenericOp(ktdf::StageOp stage) {
     return WalkResult::advance();
   });
   return found;
-}
-
-// ---------------------------------------------------------------------------
-// Helper: whether the body of `generic_op`, a reduction with one input and one
-// output, is exactly one associative and commutative op over its two block
-// arguments, followed by the yield of its result.
-//
-// Chunking reduces each chunk on its own and then merges a chunk's result into
-// the partial result of the chunks before it by reapplying the body, with the
-// partial result as the input element.  That merge is only the reduction when
-// the body is a plain combiner of the two: reassociating it across chunks then
-// gives the same result.  A body that does more, such as acc + x * x, would
-// apply the extra work to the partial result as well.
-// ---------------------------------------------------------------------------
-static bool isAssociativeCommutativeCombiner(linalg::GenericOp generic_op) {
-  Block* body = generic_op.getBody();
-  if (body->getNumArguments() != 2 || !llvm::hasNItems(*body, 2)) return false;
-
-  Operation& combiner = body->front();
-  if (!isa<arith::AddFOp, arith::AddIOp, arith::MulFOp, arith::MulIOp,
-           arith::MaximumFOp, arith::MinimumFOp, arith::MaxNumFOp,
-           arith::MinNumFOp, arith::MaxSIOp, arith::MinSIOp, arith::MaxUIOp,
-           arith::MinUIOp, arith::AndIOp, arith::OrIOp, arith::XOrIOp>(
-          combiner))
-    return false;
-
-  // The combiner's operands are the input element and the accumulator, in
-  // either order.
-  Value in = body->getArgument(0);
-  Value acc = body->getArgument(1);
-  if (combiner.getNumOperands() != 2) return false;
-  Value lhs = combiner.getOperand(0);
-  Value rhs = combiner.getOperand(1);
-  if (!((lhs == in && rhs == acc) || (lhs == acc && rhs == in))) return false;
-
-  auto yield = dyn_cast<linalg::YieldOp>(body->getTerminator());
-  return yield && yield->getNumOperands() == 1 &&
-         yield->getOperand(0) == combiner.getResult(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -462,13 +427,22 @@ struct ReductionDimChunkingPass
              << " inputs is not supported; the pass can chunk only a "
                 "single input";
 
-    // Chunks are merged by reapplying the body, which is only the reduction
-    // for a plain associative and commutative combiner.
-    if (!isAssociativeCommutativeCombiner(generic_op))
+    // The rewrite carries one partial result from chunk to chunk.
+    if (generic_op.getNumDpsInits() != 1)
       return generic_op.emitError(PASS_NAME)
-             << ": the reduction body is not a single associative and "
-                "commutative op over the input element and the accumulator, "
-                "so its chunks cannot be merged";
+             << ": a reduction with " << generic_op.getNumDpsInits()
+             << " results is not supported; the pass can chunk only a "
+                "single result";
+
+    // A chunk's result is merged into the partial result of the chunks before
+    // it by the combiner alone, which needs the body to be an associative and
+    // commutative combiner over the accumulator and an expression of the
+    // inputs.
+    if (failed(findReductionCombiner(generic_op, /*result=*/0, [&] {
+          return generic_op.emitError(PASS_NAME)
+                 << ": the chunks of the reduction cannot be merged: ";
+        })))
+      return failure();
 
     return rewriteComputeStage(inner_pipeline, load_stage, compute_stage,
                                store_stage, generic_op,

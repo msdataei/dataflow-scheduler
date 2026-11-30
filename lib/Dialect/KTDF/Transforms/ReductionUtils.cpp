@@ -27,9 +27,11 @@
 #include "dataflow-scheduler/Dialect/KTDF/Utils/Utils.h"
 #include "dataflow-scheduler/Dialect/KTDFArch/Analysis/Mapping.h"
 #include "dataflow-scheduler/Transforms/Utils/Utils.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/AffineExpr.h"
@@ -132,6 +134,171 @@ ktdf_arch::ExecutionUnitOp findDefaultComputeUnit(
     compute = unit;
   }
   return compute;
+}
+
+// ---------------------------------------------------------------------------
+// The operand of the two-operand `accumulates` on which the value `running`
+// reaches it, either directly or through one single-operand op. nullopt where
+// it reaches it on neither.
+// ---------------------------------------------------------------------------
+static std::optional<unsigned> findRunningOperand(Operation* accumulates,
+                                                  Value running) {
+  for (unsigned i = 0; i < 2; ++i) {
+    Value side = accumulates->getOperand(i);
+    if (side == running) return i;
+    Operation* through = side.getDefiningOp();
+    if (through != nullptr && through->getNumOperands() == 1 &&
+        through->getOperand(0) == running)
+      return i;
+  }
+  return std::nullopt;
+}
+
+// ---------------------------------------------------------------------------
+// Whether `value`, used in the body of `generic`, depends on one of the
+// body's accumulators: the block arguments of its inits.
+// ---------------------------------------------------------------------------
+static bool dependsOnAccumulator(linalg::GenericOp generic, Value value) {
+  Block* body = generic.getBody();
+  const unsigned num_inputs = generic.getNumDpsInputs();
+  SmallVector<Value> worklist = {value};
+  llvm::DenseSet<Value> seen;
+  while (!worklist.empty()) {
+    Value current = worklist.pop_back_val();
+    if (!seen.insert(current).second) continue;
+    if (auto argument = dyn_cast<BlockArgument>(current)) {
+      if (argument.getOwner() == body && argument.getArgNumber() >= num_inputs)
+        return true;
+      continue;
+    }
+    // A value from above the body depends on no accumulator. An op in the
+    // body may use one in a region of its own, so every op nested in it is
+    // looked through as well.
+    Operation* def = current.getDefiningOp();
+    if (def->getBlock() != body) continue;
+    def->walk([&](Operation* nested) {
+      llvm::append_range(worklist, nested->getOperands());
+    });
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Whether `accumulates`, whose running value reaches it through `through`,
+// is an absmax: a math.absf of the running value under an arith.maxnumf or
+// arith.maximumf, whose other operand `input_side` is a math.absf too.
+// ---------------------------------------------------------------------------
+static bool isAbsMax(Operation* accumulates, Operation* through,
+                     Value input_side) {
+  return isa<math::AbsFOp>(through) &&
+         isa<arith::MaxNumFOp, arith::MaximumFOp>(accumulates) &&
+         input_side.getDefiningOp<math::AbsFOp>() != nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// findReductionCombiner
+// ---------------------------------------------------------------------------
+FailureOr<ReductionCombiner> findReductionCombiner(
+    linalg::GenericOp generic, unsigned result,
+    function_ref<InFlightDiagnostic()> emit_error) {
+  auto fail = [&]() -> InFlightDiagnostic {
+    if (emit_error) return emit_error() << "result " << result << " ";
+    return InFlightDiagnostic();
+  };
+
+  Block* body = generic.getBody();
+  auto yield = cast<linalg::YieldOp>(body->getTerminator());
+  Operation* accumulates = yield.getOperand(result).getDefiningOp();
+  if (accumulates == nullptr || accumulates->getBlock() != body ||
+      !isa<arith::AddFOp, arith::AddIOp, arith::MulFOp, arith::MulIOp,
+           arith::MaximumFOp, arith::MinimumFOp, arith::MaxNumFOp,
+           arith::MinNumFOp, arith::MaxSIOp, arith::MinSIOp, arith::MaxUIOp,
+           arith::MinUIOp, arith::AndIOp, arith::OrIOp, arith::XOrIOp>(
+          accumulates)) {
+    fail() << "is not accumulated by an associative and commutative op";
+    return failure();
+  }
+
+  BlockArgument running = generic.getMatchingBlockArgument(
+      generic.getDpsInitOperand(static_cast<int64_t>(result)));
+  std::optional<unsigned> running_operand =
+      findRunningOperand(accumulates, running);
+  if (!running_operand) {
+    fail() << "is not accumulated over the value running through it";
+    return failure();
+  }
+  Value running_side = accumulates->getOperand(*running_operand);
+  Value input_side = accumulates->getOperand(1 - *running_operand);
+
+  if (dependsOnAccumulator(generic, input_side)) {
+    fail() << "accumulates a value that depends on an accumulator, not on the "
+              "inputs alone";
+    return failure();
+  }
+
+  Operation* through =
+      running_side == running ? nullptr : running_side.getDefiningOp();
+  if (through != nullptr && !isAbsMax(accumulates, through, input_side)) {
+    fail() << "passes the running value through " << through->getName()
+           << " before accumulating it, which only the math.absf of an "
+              "absmax may do";
+    return failure();
+  }
+
+  return ReductionCombiner{accumulates, *running_operand, through};
+}
+
+// ---------------------------------------------------------------------------
+// buildReductionMergeBody
+// ---------------------------------------------------------------------------
+void buildReductionMergeBody(linalg::GenericOp src, linalg::GenericOp merge) {
+  const unsigned results = static_cast<unsigned>(src.getNumDpsInits());
+
+  OpBuilder builder(merge.getContext());
+  Block* body = builder.createBlock(&merge.getRegion());
+
+  // A partial result in, then the carried one out, per result.
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    for (unsigned r = 0; r < results; ++r) {
+      Type type =
+          src.getMatchingBlockArgument(src.getDpsInitOperand(r)).getType();
+      body->addArgument(type, merge.getLoc());
+    }
+  }
+
+  builder.setInsertionPointToEnd(body);
+  SmallVector<Value> accumulated;
+  for (unsigned r = 0; r < results; ++r) {
+    FailureOr<ReductionCombiner> combiner = findReductionCombiner(src, r);
+    assert(succeeded(combiner) && "merging a result that has no combiner");
+
+    // What stands in for a side is g rebuilt over the argument where there is
+    // a g, and the argument itself where there is not.
+    auto standIn = [&](Value argument) -> Value {
+      if (combiner->through == nullptr) return argument;
+      Operation* rebuilt = combiner->through->clone();
+      rebuilt->setOperand(0, argument);
+      builder.insert(rebuilt);
+      return rebuilt->getResult(0);
+    };
+
+    Value partial = body->getArgument(r);
+    Value carried = body->getArgument(results + r);
+
+    // Stand-ins are built in operand order, and each keeps its side: the
+    // carried result runs where the accumulator ran.
+    SmallVector<Value, 2> operands;
+    for (unsigned i = 0; i < 2; ++i) {
+      operands.push_back(
+          standIn(i == combiner->running_operand ? carried : partial));
+    }
+    Operation* combines = combiner->accumulates->clone();
+    combines->setOperands(operands);
+    builder.insert(combines);
+    accumulated.push_back(combines->getResult(0));
+  }
+
+  linalg::YieldOp::create(builder, merge.getLoc(), accumulated);
 }
 
 // ---------------------------------------------------------------------------
@@ -401,19 +568,11 @@ void StageFactory::buildComputeStage(Value condition,
         /*outputs=*/ValueRange{empty_tensor},
         /*indexingMaps=*/indexing_maps,
         /*iteratorTypes=*/parallel_iters);
-    Type elem_type = output_tensor_type.getElementType();
-    Block* new_body = &combine_generic.getRegion().emplaceBlock();
-    new_body->addArgument(elem_type, loc_);  // ins[0] element
-    new_body->addArgument(elem_type, loc_);  // outs[0] element
 
-    // Clone the scalar body ops from the original generic, remapping its block
-    // args to the new block args.
-    IRMapping body_map;
-    Block* orig_body = generic_op.getBody();
-    body_map.map(orig_body->getArgument(0), new_body->getArgument(0));
-    body_map.map(orig_body->getArgument(1), new_body->getArgument(1));
-    OpBuilder body_bldr = OpBuilder::atBlockBegin(new_body);
-    for (auto& op : *orig_body) body_bldr.clone(op, body_map);
+    // The merge is the combiner alone: the first generic has already applied
+    // the rest of the body to this chunk, and the partial holds the chunks
+    // before it reduced the same way.
+    buildReductionMergeBody(generic_op, combine_generic);
 
     scf::YieldOp::create(else_bldr, loc_, combine_generic.getResult(0));
   }

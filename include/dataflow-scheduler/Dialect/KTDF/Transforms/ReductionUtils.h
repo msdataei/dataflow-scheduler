@@ -112,6 +112,52 @@ ktdf_arch::ExecutionUnitOp findDefaultComputeUnit(
     const ktdf_arch::ResourceKinds& kinds);
 
 // ---------------------------------------------------------------------------
+// How one result of a reduction linalg.generic accumulates: the op that
+// accumulates it, and the op, if any, the running value passes through on its
+// way there.
+// ---------------------------------------------------------------------------
+struct ReductionCombiner {
+  Operation* accumulates = nullptr;  // C: the op whose result is yielded
+  unsigned running_operand = 0;  // the operand of C the running value reaches
+  Operation* through = nullptr;  // g in C(f(inputs), g(acc)), or null
+};
+
+// ---------------------------------------------------------------------------
+// Return the combiner of result `result` of `generic`, whose body yields it as
+//   C(f(inputs...), g(acc))
+// with the two operands of C in either order, where
+//   - C is associative and commutative: addf/addi, mulf/muli,
+//     maximumf/minimumf, maxnumf/minnumf, max/min si/ui, andi/ori/xori;
+//   - f(inputs...) depends on no accumulator. It is any expression of the
+//     inputs, or an input itself;
+//   - g is absent, or is the math.absf of an absmax: C is a maxnumf or a
+//     maximumf whose other operand is a math.absf too.
+//
+// Fails on any other body. The reason is appended to `emit_error()` if given;
+// without it the failure is silent.
+// ---------------------------------------------------------------------------
+FailureOr<ReductionCombiner> findReductionCombiner(
+    linalg::GenericOp generic, unsigned result,
+    function_ref<InFlightDiagnostic()> emit_error = {});
+
+// ---------------------------------------------------------------------------
+// Give `merge` the body that merges partial results of `src`. `merge` is a
+// linalg.generic with an empty region, whose inputs are one partial result per
+// result of `src` and whose inits are one carried result per result of `src`.
+// The body takes them in that order,
+//   ^bb0(%partial_0, ..., %partial_n, %carried_0, ..., %carried_n)
+// and yields, per result, its combiner over the two alone:
+//   C(stand(partial), stand(carried)),  stand(v) = g(v) with a g, else v
+// Nothing of f is rebuilt, since every partial result has had it applied.
+// The abs of an absmax is kept: every partial result is non-negative, so abs
+// is the identity on it, and the merge keeps the maxnumf(absf, absf) form the
+// absmax lowering recognizes.
+//
+// Every result of `src` must have a combiner (see findReductionCombiner).
+// ---------------------------------------------------------------------------
+void buildReductionMergeBody(linalg::GenericOp src, linalg::GenericOp merge);
+
+// ---------------------------------------------------------------------------
 // Result of StageFactory::buildFifoPrivate.
 //
 // Wraps the ktdf.private op and records the begin-offset of each group of
@@ -278,9 +324,10 @@ class StageFactory {
   //   - condition == true  (first iteration):
   //       yield the first generic result directly (no prior partial).
   //   - condition == false (subsequent iterations):
-  //       read the running partial from fifo_partial[0], run a second cloned
-  //       linalg.generic with input=partial and output=first generic result,
-  //       and yield the second generic result.
+  //       read the running partial from fifo_partial[0], merge it into the
+  //       first generic result with a second linalg.generic (input=partial,
+  //       output=first generic result) whose body is the reduction's combiner
+  //       alone (see buildReductionMergeBody), and yield its result.
   //
   // The conditional result is written to fifo_out[0] (unconditional).
   //
@@ -292,7 +339,8 @@ class StageFactory {
   //   condition               — i1 value; true on the first chunk iteration.
   //   chunk_input_tensor_type — tensor type for one input chunk.
   //   output_tensor_type      — tensor type for the reduction result.
-  //   generic_op              — original linalg.generic to clone.
+  //   generic_op              — original linalg.generic to clone. Its result
+  //                             must have a combiner (findReductionCombiner).
   //   cfg                     — slot layout and token count for this pipeline.
   // -------------------------------------------------------------------------
   void buildComputeStage(Value condition,

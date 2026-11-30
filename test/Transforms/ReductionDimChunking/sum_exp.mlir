@@ -1,0 +1,62 @@
+// RUN: dataflow-scheduler-opt --reduction-dim-chunking="num-chunks=4" %s | FileCheck %s
+
+// A sum of exps, the softmax denominator: acc + exp(x). Each chunk is reduced
+// by a copy of the body, which takes the exp of its elements. A chunk's result
+// is merged into the partial result of the chunks before it by the combiner
+// alone, an addf: an exp there would take the exp of a partial sum.
+
+// CHECK-LABEL: func.func @sum_exp
+// CHECK:       %[[CHUNK:.*]] = linalg.generic
+// CHECK-SAME:      ins(%{{.*}} : tensor<1x64x64xf16>) outs(%{{.*}} : tensor<1x64xf16>)
+// CHECK-NEXT:  ^bb0(%[[A:.*]]: f16, %[[ACC:.*]]: f16):
+// CHECK-NEXT:    %[[EX:.*]] = math.exp %[[A]] : f16
+// CHECK-NEXT:    %[[S:.*]] = arith.addf %[[EX]], %[[ACC]] : f16
+// CHECK-NEXT:    linalg.yield %[[S]] : f16
+
+// CHECK:       } else {
+// CHECK-NEXT:    %[[PARTIAL:.*]] = ktdf.read_from_fifo
+// CHECK-NEXT:    linalg.generic
+// CHECK-SAME:        ins(%[[PARTIAL]] : tensor<1x64xf16>) outs(%[[CHUNK]] : tensor<1x64xf16>)
+// CHECK-NEXT:    ^bb0(%[[P:.*]]: f16, %[[C:.*]]: f16):
+// CHECK-NEXT:      %[[M:.*]] = arith.addf %[[P]], %[[C]] : f16
+// CHECK-NEXT:      linalg.yield %[[M]] : f16
+
+#in  = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+#out = affine_map<(d0, d1, d2) -> (d0, d2)>
+module {
+  ktdf_arch.device @sample_device import("../../Dialect/KTDFArch/sample_device.mlir")
+  func.func @sum_exp(%src: memref<2x1x256x64xf16, "L1">, %dst: memref<2x1x64xf16, "L1">) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    scf.for %b = %c0 to %c2 step %c1 {
+      ktdf.pipeline {
+        %p:4 = ktdf.private -> (!ktdf.fifo.slot<"L1LU" -> "SFU", 16384xf16>, !ktdf.fifo.slot<"SFU" -> "L1SU", 64xf16>, !ktdf.token, !ktdf.token) {
+          %i = ktdf.fifo.allocate() -> !ktdf.fifo.slot<"L1LU" -> "SFU", 16384xf16>
+          %o = ktdf.fifo.allocate() -> !ktdf.fifo.slot<"SFU" -> "L1SU", 64xf16>
+          %t0 = ktdf.create_token : !ktdf.token
+          %t1 = ktdf.create_token : !ktdf.token
+          ktdf.private_yield %i, %o, %t0, %t1 : !ktdf.fifo.slot<"L1LU" -> "SFU", 16384xf16>, !ktdf.fifo.slot<"SFU" -> "L1SU", 64xf16>, !ktdf.token, !ktdf.token
+        }
+        ktdf.stage depends_in(none) depends_out(%p#2) {
+          ktdf.data_transfer from %src[%b, 0, 0, 0] size [1, 1, 256, 64] to %p#0 size [16384] : memref<2x1x256x64xf16, "L1">, !ktdf.fifo.slot<"L1LU" -> "SFU", 16384xf16>
+        } {applicable_units = ["L1LU"]}
+        ktdf.stage depends_in(%p#2) depends_out(%p#3) {
+          %x = ktdf.read_from_fifo %p#0 : <"L1LU" -> "SFU", 16384xf16> -> tensor<1x256x64xf16>
+          %e = tensor.empty() : tensor<1x64xf16>
+          %r = linalg.generic {indexing_maps = [#in, #out], iterator_types = ["parallel", "reduction", "parallel"]} ins(%x : tensor<1x256x64xf16>) outs(%e : tensor<1x64xf16>) {
+          ^bb0(%a: f16, %acc: f16):
+            %ex = math.exp %a : f16
+            %s  = arith.addf %ex, %acc : f16
+            linalg.yield %s : f16
+          } -> tensor<1x64xf16>
+          ktdf.write_to_fifo %r, %p#1 : tensor<1x64xf16>, <"SFU" -> "L1SU", 64xf16>
+        } {applicable_units = ["SFU"]}
+        ktdf.stage depends_in(%p#3) depends_out(none) {
+          ktdf.data_transfer from %p#1 size [64] to %dst[%b, 0, 0] size [1, 1, 64] : !ktdf.fifo.slot<"SFU" -> "L1SU", 64xf16>, memref<2x1x64xf16, "L1">
+        } {applicable_units = ["L1SU"]}
+      }
+    }
+    return
+  }
+}

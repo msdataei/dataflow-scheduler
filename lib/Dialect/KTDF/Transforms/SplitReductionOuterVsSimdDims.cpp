@@ -33,9 +33,7 @@
 #include "dataflow-scheduler/Transforms/Utils/Utils.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/DebugLog.h"
-#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
-#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/AffineMap.h"
@@ -217,132 +215,6 @@ static void cloneGenericBody(linalg::GenericOp src, linalg::GenericOp dst) {
 }
 
 // ---------------------------------------------------------------------------
-// The operand of the two-operand `accumulates` on which the value `running`
-// reaches it, either directly or through one single-operand op. nullopt where
-// it reaches it on neither.
-// ---------------------------------------------------------------------------
-static std::optional<unsigned> findRunningOperand(Operation* accumulates,
-                                                  Value running) {
-  for (unsigned i = 0; i < 2; ++i) {
-    Value side = accumulates->getOperand(i);
-    if (side == running) return i;
-    Operation* through = side.getDefiningOp();
-    if (through != nullptr && through->getNumOperands() == 1 &&
-        through->getOperand(0) == running)
-      return i;
-  }
-  return std::nullopt;
-}
-
-// ---------------------------------------------------------------------------
-// Whether `accumulates`, whose running value reaches it through `through`,
-// is an absmax: a math.absf of the running value under an arith.maxnumf or
-// arith.maximumf, whose other operand `input_side` is a math.absf too.
-// ---------------------------------------------------------------------------
-static bool isAbsMax(Operation* accumulates, Operation* through,
-                     Value input_side) {
-  return isa<math::AbsFOp>(through) &&
-         isa<arith::MaxNumFOp, arith::MaximumFOp>(accumulates) &&
-         input_side.getDefiningOp<math::AbsFOp>() != nullptr;
-}
-
-// ---------------------------------------------------------------------------
-// Give `g2` the body that accumulates what `src` partially reduced.
-//
-// Not a copy of `src`'s body. Per result, that body has the form
-//   C(f(inputs), g(acc))
-// f works out each element's contribution -- the square of a sum of squares,
-// the exp of a sum of exps -- and G1 has applied it already. What is left is C
-// over the partial result and the running one, and nothing of f is rebuilt.
-//
-// g is the op, if any, the running value passes through on its way to C. Only
-// an absmax may have one: a math.absf under an arith.maxnumf or
-// arith.maximumf whose other operand is a math.absf too. Every partial result
-// is then non-negative, so the abs is the identity on it. It is still rebuilt
-// over both sides, which keeps the maxnumf(absf, absf) form the absmax
-// lowering recognizes.
-//
-// Fails where a result is not accumulated by one op over the value running
-// through it, or where the running value passes through any other op on its
-// way, since there is no merge that is correct for it.
-// ---------------------------------------------------------------------------
-static LogicalResult buildCombinerBody(linalg::GenericOp src,
-                                       linalg::GenericOp g2) {
-  Block& src_body = src.getRegion().front();
-  auto src_yield = cast<linalg::YieldOp>(src_body.getTerminator());
-  const unsigned results = static_cast<unsigned>(src.getNumDpsInits());
-  const unsigned src_inputs = static_cast<unsigned>(src.getNumDpsInputs());
-
-  OpBuilder builder(g2.getContext());
-  Block* body = builder.createBlock(&g2.getRegion());
-
-  // A partial result in, the running one out, per result.
-  for (unsigned r = 0; r < results; ++r) {
-    body->addArgument(src_body.getArgument(src_inputs + r).getType(),
-                      g2.getLoc());
-  }
-  for (unsigned r = 0; r < results; ++r) {
-    body->addArgument(src_body.getArgument(src_inputs + r).getType(),
-                      g2.getLoc());
-  }
-
-  builder.setInsertionPointToEnd(body);
-  SmallVector<Value> accumulated;
-  for (unsigned r = 0; r < results; ++r) {
-    Operation* accumulates = src_yield.getOperand(r).getDefiningOp();
-    BlockArgument running = src_body.getArgument(src_inputs + r);
-    if (!accumulates || accumulates->getNumOperands() != 2) {
-      return src.emitError("result ")
-             << r << " is not accumulated by an op over two values";
-    }
-
-    std::optional<unsigned> running_operand =
-        findRunningOperand(accumulates, running);
-    if (!running_operand) {
-      return src.emitError("result ")
-             << r << " is not accumulated over the value running through it";
-    }
-    Value running_side = accumulates->getOperand(*running_operand);
-    Value input_side = accumulates->getOperand(1 - *running_operand);
-    Operation* through =
-        running_side == running ? nullptr : running_side.getDefiningOp();
-
-    if (through != nullptr && !isAbsMax(accumulates, through, input_side)) {
-      return src.emitError("result ")
-             << r << " passes the running value through " << through->getName()
-             << " before accumulating it, which only the math.absf of an "
-                "absmax may do";
-    }
-
-    // What stands in for a side is g rebuilt over the argument where there is
-    // a g, and the argument itself where there is not. The input side's own
-    // op, f, is never rebuilt: G1 has applied it.
-    auto standIn = [&](Value argument) -> Value {
-      if (through == nullptr) return argument;
-      Operation* rebuilt = through->clone();
-      rebuilt->setOperand(0, argument);
-      builder.insert(rebuilt);
-      return rebuilt->getResult(0);
-    };
-
-    Value partial = body->getArgument(r);
-    Value carried = body->getArgument(results + r);
-
-    // Stand-ins are built in operand order, and each keeps its side.
-    SmallVector<Value, 2> operands;
-    for (unsigned i = 0; i < 2; ++i)
-      operands.push_back(standIn(i == *running_operand ? carried : partial));
-    Operation* combines = accumulates->clone();
-    combines->setOperands(operands);
-    builder.insert(combines);
-    accumulated.push_back(combines->getResult(0));
-  }
-
-  linalg::YieldOp::create(builder, g2.getLoc(), accumulated);
-  return success();
-}
-
-// ---------------------------------------------------------------------------
 // Split a reduction linalg.generic into two:
 //
 //   Generic 1 (outer reduction): reduces the outer dims.
@@ -356,10 +228,12 @@ static LogicalResult buildCombinerBody(linalg::GenericOp src,
 //     Input:  intermediate tensor (result of Generic 1)
 //     Output: same type as the original output
 //     Iterator types: SIMD dims → reduction, all other dims → parallel.
+//     Body: the combiner of the original body alone, since Generic 1 has
+//           applied the rest of it (ktdf::buildReductionMergeBody).
 //
 // The original generic is replaced by the result of Generic 2 and erased.
 // ---------------------------------------------------------------------------
-static LogicalResult splitDim(CandidateInfo& info) {
+static void splitDim(CandidateInfo& info) {
   linalg::GenericOp generic_op = info.generic_op;
   LDBG(1) << PASS_NAME ": splitDim on generic at " << generic_op.getLoc();
 
@@ -548,7 +422,7 @@ static LogicalResult splitDim(CandidateInfo& info) {
                                       /*resultTensorTypes=*/out_types,
                                       /*inputs=*/g2_inputs, out_inits, g2_maps,
                                       g2_iter_types);
-  if (failed(buildCombinerBody(generic_op, g2))) return failure();
+  ktdf::buildReductionMergeBody(generic_op, g2);
 
   // ── Replace and erase original generic and its now-dead output inits ─────
   // Transformation:
@@ -576,7 +450,6 @@ static LogicalResult splitDim(CandidateInfo& info) {
       if (isOpTriviallyDead(def)) def->erase();
     }
   }
-  return success();
 }
 
 struct SplitReductionOuterVsSimdDimsPass
@@ -641,7 +514,16 @@ struct SplitReductionOuterVsSimdDimsPass
           partitionReductionDims(generic_op, vector_length);
       if (failed(info)) return signalPassFailure();
       if (!*info) continue;
-      if (failed(splitDim(**info))) return signalPassFailure();
+
+      // The second generic merges the partial results by each result's
+      // combiner alone. Checked before anything is rewritten.
+      for (unsigned r = 0; r < generic_op.getNumDpsInits(); ++r) {
+        if (failed(ktdf::findReductionCombiner(generic_op, r, [&] {
+              return generic_op.emitError(PASS_NAME) << ": ";
+            })))
+          return signalPassFailure();
+      }
+      splitDim(**info);
     }
   }
 };
