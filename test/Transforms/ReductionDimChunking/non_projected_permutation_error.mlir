@@ -14,7 +14,7 @@
 module {
   ktdf_arch.device @sample_device import("../../Dialect/KTDFArch/sample_device.mlir")
   func.func @windowed_sum(%src: memref<7x4x64xf16, "L1">, %dst: memref<4x64xf16, "L1">) {
-    // expected-error @below {{reduction-dim-chunking: the first input of the reduction is not indexed by a projected permutation, so its chunk cannot be sliced}}
+    // expected-error @below {{reduction-dim-chunking: input 0 of the reduction is not indexed by a projected permutation, so its chunk cannot be sliced}}
     ktdf.pipeline {
       %p:4 = ktdf.private -> (!ktdf.fifo.slot<"L1LU" -> "SFU", 1792xf16>, !ktdf.fifo.slot<"SFU" -> "L1SU", 256xf16>, !ktdf.token, !ktdf.token) {
         %i = ktdf.fifo.allocate() -> !ktdf.fifo.slot<"L1LU" -> "SFU", 1792xf16>

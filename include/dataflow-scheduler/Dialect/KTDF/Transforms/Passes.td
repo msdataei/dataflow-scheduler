@@ -330,21 +330,28 @@ def ReductionDimChunkingPass : Pass<"reduction-dim-chunking", "mlir::ModuleOp"> 
     remaining_chunk) into that dimension and passes remaining/gcd inward.
     Dimensions with a symbolic (dynamic) size are skipped without consuming
     any of the remaining chunk budget.  The SIMD dimensions are never
-    chunked — the reduction dims behind the trailing input dimensions that
-    hold one SIMD vector (as many input elements as the default compute unit
-    has vector lanes) are excluded before distribution begins.  They can be
-    more than one dimension (e.g. [..., 32, 2] for a 64-element SIMD vector).
+    chunked — the reduction dims behind the trailing dimensions of any input
+    that hold one SIMD vector (as many of its elements as the default compute
+    unit has vector lanes) are excluded before distribution begins.  They can
+    be more than one dimension (e.g. [..., 32, 2] for a 64-element SIMD
+    vector), and differ between inputs indexed by different maps.
 
     When num-chunks is specified explicitly, multi-dim chunking is applied:
     one value per reduction dimension (in iterator-type order), one nested
     scf.for per dim (dims with chunk count 1 produce no loop).  The counts
-    must not split a SIMD vector: only the outermost SIMD dimension can be
-    chunked, into chunks holding whole SIMD vectors.
+    must not split a SIMD vector of any input: only the outermost SIMD
+    dimension of an input can be chunked, into chunks holding whole SIMD
+    vectors.
+
+    A reduction may have several inputs.  Each is chunked along the dims its
+    chunked loop dims index, through its own indexing map, and gets an
+    in-slot of its own.  Every chunked loop dim must index every input: an
+    input that would stay whole (a broadcast operand) is rejected.
 
     First-vs-rest accumulation behaviour is selected at runtime via
     `%condition = AND(iv_j == 0 for all active chunk loop IVs)`:
 
-      Load stage   : transfers the current input chunk slice to fifo_in.
+      Load stage   : transfers each input's current chunk slice to its fifo_in.
                      When !condition, also transfers the partial accumulator
                      (the existing local memory output buffer) to fifo_partial so the
                      Compute stage can read it back.
@@ -373,12 +380,13 @@ def ReductionDimChunkingPass : Pass<"reduction-dim-chunking", "mlir::ModuleOp"> 
     value per dim, in iterator-type order).  Values may differ across dims;
     the pass emits one nested scf.for per dim (dims with chunk count 1
     produce no loop).  When omitted (the default), the pass infers the
-    chunk count automatically from the input tensor size and the
+    chunk count automatically from the input tensor sizes and the
     `chunk-size-threshold` option, then distributes it across dims using
     the GCD-based outer-to-inner strategy described above.
 
     Option `chunk-size-threshold` (default 1 MiB = 1048576 bytes) is the
-    per-chunk byte budget used when `num-chunks` is not provided.  It is
+    per-chunk byte budget used when `num-chunks` is not provided.  It budgets
+    all the inputs of one chunk together: their bytes are summed.  It is
     ignored when `num-chunks` is explicitly set.
   }];
   let constructor = "::mlir::ktdf::createReductionDimChunkingPass()";
@@ -392,8 +400,9 @@ def ReductionDimChunkingPass : Pass<"reduction-dim-chunking", "mlir::ModuleOp"> 
                "distributes it via the GCD-based outer-to-inner strategy.">,
     Option<"chunkSizeThreshold", "chunk-size-threshold", "int64_t",
            "1048576",
-           "Per-chunk size budget in bytes used for automatic numChunks "
-           "inference when num-chunks is not specified (default: 1 MiB).">
+           "Per-chunk size budget in bytes, over all inputs of a chunk "
+           "together, used for automatic numChunks inference when "
+           "num-chunks is not specified (default: 1 MiB).">
   ];
   let dependentDialects = [
     "mlir::ktdf::KTDFDialect",
