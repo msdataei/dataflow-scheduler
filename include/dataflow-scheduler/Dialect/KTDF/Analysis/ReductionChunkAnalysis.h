@@ -47,6 +47,7 @@
 #include <optional>
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 
@@ -97,24 +98,26 @@ std::optional<ReductionChunkResult> analyzeReductionChunks(
 /// Dimensions whose size is `ShapedType::kDynamic` are skipped without
 /// consuming budget.  Iteration stops once `remaining_chunk_size` reaches 1.
 ///
-/// The SIMD dims must never be chunked, so `reduction_dims` must not hold
-/// any of `simd_dims` (asserted). The caller excludes them before calling
-/// here.
+/// A dim may only be cut into chunk counts that `splits_simd_vector` accepts:
+/// where it would cut `g` chunks that split a SIMD vector, the dim takes the
+/// largest factor of `g` that does not, down to 1 (no cut).  This lets the
+/// outermost SIMD dim of an input be chunked into whole SIMD vectors.
 ///
 /// Returns std::nullopt if `remaining_chunk_size` is still > 1 after all
 /// dimensions have been visited (budget could not be fully distributed).
 ///
-/// \param generic_op      The reduction whose loop dims are chunked; each
-///                        dim's size is its static loop range.
-/// \param reduction_dims  Chunkable reduction loop dims, outermost first.
-///                        Dynamic dimensions are skipped.
-/// \param simd_dims       The SIMD dims of every input: the loop dims behind
-///                        the trailing axes of any input that hold one SIMD
-///                        vector (see findReductionSimdDims).
-/// \param chunk_size      The chunk count to distribute (must be ≥ 1).
+/// \param generic_op          The reduction whose loop dims are chunked; each
+///                            dim's size is its static loop range.
+/// \param reduction_dims      Chunkable reduction loop dims, in the order they
+///                            take the budget. Dynamic dimensions are skipped.
+/// \param chunk_size          The chunk count to distribute (must be ≥ 1).
+/// \param splits_simd_vector  Whether cutting a dim into a number of chunks
+///                            would split a SIMD vector. Absent, no cut does.
 std::optional<llvm::SmallVector<int64_t>> computeChunkDims(
     linalg::GenericOp generic_op, llvm::ArrayRef<unsigned> reduction_dims,
-    llvm::ArrayRef<unsigned> simd_dims, int64_t chunk_size);
+    int64_t chunk_size,
+    llvm::function_ref<bool(unsigned dim, int64_t num_chunks)>
+        splits_simd_vector = {});
 
 }  // namespace mlir::ktdf
 

@@ -1,9 +1,11 @@
 // RUN: dataflow-scheduler-opt --reduction-dim-chunking="chunk-size-threshold=8192" --split-input-file %s | FileCheck %s
 
-// The threshold path never chunks a SIMD dim. For f16 the default compute
-// unit has 64 vector lanes, so the SIMD dims are the trailing input axes that
-// hold 64 elements. The reduction dims it excludes are the ones indexing those
-// axes, which under a permuted map are not necessarily the innermost loop dims.
+// The threshold path chunks a SIMD dim only if it is the outermost SIMD dim,
+// after every other dim, and in chunks of whole SIMD vectors. For f16 the
+// default compute unit has 64 vector lanes, so the SIMD dims are the trailing
+// input axes that hold 64 elements. The reduction dims it treats so are the
+// ones indexing those axes, which under a permuted map are not necessarily the
+// innermost loop dims.
 
 // The SIMD dim is the 64-wide input dim 2, held by the parallel d1. The
 // reduction is the innermost loop dim d2 but indexes input dim 1, outside the
@@ -107,30 +109,23 @@ module {
 
 // -----
 
-// The reduction loop dim d1 indexes the 256-wide input dim 2, which is the
-// SIMD dim, so it is not chunked, although it is not the innermost loop dim.
+// The reduction loop dim d1 indexes the 256-wide input dim 2, which holds the
+// SIMD dims, although it is not the innermost loop dim. It is the outermost
+// SIMD dim, so the threshold path cuts it, into chunks of whole SIMD vectors:
+// 16 KiB of input in 2 chunks of 128 elements, 2 SIMD vectors each.
 // CHECK-DAG: #[[$PERM_IN:map[0-9]*]] = affine_map<(d0, d1, d2) -> (d0, d2, d1)>
 // CHECK-DAG: #[[$PERM_OUT:map[0-9]*]] = affine_map<(d0, d1, d2) -> (d0, d2)>
 // CHECK-LABEL: func.func @permuted(
 // CHECK-SAME:      %[[IN:[a-z0-9_]+]]: memref<2x1x32x256xf16, "L1">, %[[OUT:[a-z0-9_]+]]: memref<2x1x32xf16, "L1">)
 // CHECK:         scf.for %[[B:[a-z0-9_]+]] = %{{.+}} to %{{.+}} step %{{.+}} {
-// CHECK-NEXT:      ktdf.pipeline {
-// CHECK-NEXT:        %[[S:[0-9]+]]:4 = ktdf.private -> (!ktdf.fifo.slot<"L1LU" -> "SFU", 8192xf16>, !ktdf.fifo.slot<"SFU" -> "L1SU", 32xf16>, !ktdf.token, !ktdf.token) {
-// CHECK:             ktdf.stage depends_in(none) depends_out(%[[S]]#2) {
-// CHECK-NEXT:          ktdf.data_transfer from %[[IN]][%[[B]], 0, 0, 0] size [1, 1, 32, 256] to %[[S]]#0 size [8192] : memref<2x1x32x256xf16, "L1">, !ktdf.fifo.slot<"L1LU" -> "SFU", 8192xf16>
-// CHECK-NEXT:        } {applicable_units = ["L1LU"]}
-// CHECK-NEXT:        ktdf.stage depends_in(%[[S]]#2) depends_out(%[[S]]#3) {
-// CHECK-NEXT:          %[[X:[a-z0-9_]+]] = ktdf.read_from_fifo %[[S]]#0 : <"L1LU" -> "SFU", 8192xf16> -> tensor<1x32x256xf16>
-// CHECK-NEXT:          %[[E:[a-z0-9_]+]] = tensor.empty() : tensor<1x32xf16>
-// CHECK-NEXT:          %[[R:[a-z0-9_]+]] = linalg.generic {indexing_maps = [#[[$PERM_IN]], #[[$PERM_OUT]]], iterator_types = ["parallel", "reduction", "parallel"]} ins(%[[X]] : tensor<1x32x256xf16>) outs(%[[E]] : tensor<1x32xf16>) {
-// CHECK:               } -> tensor<1x32xf16>
-// CHECK-NEXT:          ktdf.write_to_fifo %[[R]], %[[S]]#1 : tensor<1x32xf16>, <"SFU" -> "L1SU", 32xf16>
-// CHECK-NEXT:        } {applicable_units = ["SFU"]}
-// CHECK-NEXT:        ktdf.stage depends_in(%[[S]]#3) depends_out(none) {
-// CHECK-NEXT:          ktdf.data_transfer from %[[S]]#1 size [32] to %[[OUT]][%[[B]], 0, 0] size [1, 1, 32] : !ktdf.fifo.slot<"SFU" -> "L1SU", 32xf16>, memref<2x1x32xf16, "L1">
-// CHECK-NEXT:        } {applicable_units = ["L1SU"]}
-// CHECK-NEXT:      }
-// CHECK-NEXT:    }
+// CHECK-NEXT:      %[[NCHUNKS:[a-z0-9_]+]] = arith.constant 2 : index
+// CHECK-NEXT:      %[[C0:[a-z0-9_]+]] = arith.constant 0 : index
+// CHECK-NEXT:      %[[C1:[a-z0-9_]+]] = arith.constant 1 : index
+// CHECK-NEXT:      scf.for %[[CHUNK:[a-z0-9_]+]] = %[[C0]] to %[[NCHUNKS]] step %[[C1]] {
+// CHECK:             ktdf.data_transfer from %[[IN]][%{{.+}}, %{{.+}}, %{{.+}}, %[[CHUNK]] * 128] size [1, 1, 32, 128] to %{{.+}}#0 size [4096]
+// CHECK:             ktdf.read_from_fifo %{{.+}}#0 : <"L1LU" -> "SFU", 4096xf16> -> tensor<1x32x128xf16>
+// CHECK-NEXT:        tensor.empty() : tensor<1x32xf16>
+// CHECK-NEXT:        linalg.generic {indexing_maps = [#[[$PERM_IN]], #[[$PERM_OUT]]], iterator_types = ["parallel", "reduction", "parallel"]} ins(%{{.+}} : tensor<1x32x128xf16>)
 #in  = affine_map<(d0, d1, d2) -> (d0, d2, d1)>
 #out = affine_map<(d0, d1, d2) -> (d0, d2)>
 module {
