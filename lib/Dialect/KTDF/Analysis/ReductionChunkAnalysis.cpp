@@ -43,28 +43,32 @@ std::optional<ReductionChunkResult> mlir::ktdf::analyzeReductionChunks(
     return std::nullopt;
   }
 
-  // Inspect the first input tensor.
-  const auto input_type =
-      dyn_cast<RankedTensorType>(generic_op.getInputs().front().getType());
-  if (!input_type) {
-    LDBG(1) << "first input is not a ranked tensor";
-    return std::nullopt;
-  }
+  // The bytes of every input together: one chunk of each is loaded at once,
+  // into slots that share one local memory budget.
+  int64_t total_bytes = 0;
+  for (auto [i, input] : llvm::enumerate(generic_op.getInputs())) {
+    const auto input_type = dyn_cast<RankedTensorType>(input.getType());
+    if (!input_type) {
+      LDBG(1) << "input " << i << " is not a ranked tensor";
+      return std::nullopt;
+    }
 
-  // Require a fixed element bit-width (rules out index type).
-  if (!input_type.getElementType().isIntOrFloat()) {
-    LDBG(1) << DEBUG_TYPE ": element type has no fixed bit-width";
-    return std::nullopt;
-  }
-  const int64_t element_bytes =
-      input_type.getElementType().getIntOrFloatBitWidth() / 8;
+    // Require a fixed element bit-width (rules out index type).
+    if (!input_type.getElementType().isIntOrFloat()) {
+      LDBG(1) << DEBUG_TYPE ": element type of input " << i
+              << " has no fixed bit-width";
+      return std::nullopt;
+    }
+    const int64_t element_bytes =
+        input_type.getElementType().getIntOrFloatBitWidth() / 8;
 
-  // Compute total input bytes; bail on dynamic dimensions.
-  if (!input_type.hasStaticShape()) {
-    LDBG(1) << "dynamic input dimension — cannot infer chunks";
-    return std::nullopt;
+    // Bail on dynamic dimensions.
+    if (!input_type.hasStaticShape()) {
+      LDBG(1) << "dynamic dimension in input " << i << " — cannot infer chunks";
+      return std::nullopt;
+    }
+    total_bytes += element_bytes * input_type.getNumElements();
   }
-  const int64_t total_bytes = element_bytes * input_type.getNumElements();
 
   // Collect reduction-dimension sizes.
   const auto loop_ranges = generic_op.getStaticLoopRanges();

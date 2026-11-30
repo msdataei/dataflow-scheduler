@@ -45,13 +45,13 @@ namespace mlir::ktdf {
 // findReductionSimdDims
 // ---------------------------------------------------------------------------
 FailureOr<SmallVector<unsigned>> findReductionSimdDims(
-    linalg::GenericOp generic_op, int64_t simd_elements,
+    OpOperand& input, int64_t simd_elements,
     function_ref<InFlightDiagnostic()> emit_error) {
-  auto input_type =
-      dyn_cast<ShapedType>(generic_op.getInputs().front().getType());
+  auto generic_op = cast<linalg::GenericOp>(input.getOwner());
+  auto input_type = dyn_cast<ShapedType>(input.get().getType());
   if (!input_type || !input_type.hasRank()) return SmallVector<unsigned>();
 
-  AffineMap input_map = generic_op.getIndexingMapsArray().front();
+  AffineMap input_map = generic_op.getMatchingIndexingMap(&input);
   auto iter_types = generic_op.getIteratorTypesArray();
 
   SmallVector<unsigned> reduction_dims;
@@ -94,6 +94,13 @@ FailureOr<SmallVector<unsigned>> findReductionSimdDims(
     return failure();
   }
   return reduction_dims;
+}
+
+FailureOr<SmallVector<unsigned>> findReductionSimdDims(
+    linalg::GenericOp generic_op, int64_t simd_elements,
+    function_ref<InFlightDiagnostic()> emit_error) {
+  return findReductionSimdDims(*generic_op.getDpsInputOperand(0), simd_elements,
+                               emit_error);
 }
 
 FailureOr<SmallVector<unsigned>> findReductionSimdDims(
@@ -361,10 +368,10 @@ FifoPrivateResult StageFactory::buildFifoPrivate(
 }
 
 void StageFactory::buildLoadStage(
-    Value condition, Value input_memref, MemRefType input_memref_type,
-    Value partial_memref, MemRefType output_memref_type,
-    ArrayRef<unsigned> input_dims, ArrayRef<int64_t> chunk_sizes,
+    Value condition, ArrayRef<ChunkLoadInput> inputs, Value partial_memref,
+    MemRefType output_memref_type, ArrayRef<int64_t> chunk_sizes,
     ArrayRef<Value> dim_ivs, const ChunkPipelineConfig& cfg) {
+  assert(inputs.size() == cfg.in_slot_types.size() && "one input per in-slot");
   // token 0: Load → Compute synchronisation (ChunkPipelineConfig convention).
   auto stage =
       ktdf::StageOp::create(pipe_bldr_, loc_,
@@ -378,7 +385,8 @@ void StageFactory::buildLoadStage(
   Value c0 = arith::ConstantIndexOp::create(b, loc_, 0);
   Value local_slot_idx = emitLocalSlotIdx(b, c0);
 
-  // Build the shared source index vector and AffineMap for all in-slots.
+  // Transfer each input's chunk into its in-slot, through a source index
+  // vector and AffineMap of its own.
   //
   // dim-0 of the memref is the batch/local slot (index = local_slot_idx, size =
   // 1). dims 1..rank-1 correspond to input tensor dims 0..rank-2:
@@ -392,48 +400,47 @@ void StageFactory::buildLoadStage(
   // Encoding iv * chunk_size inside the AffineMap avoids emitting an
   // arith.muli SSA value as an index operand, which the backend does not
   // support.
-  int64_t input_rank = input_memref_type.getRank();
-  SmallVector<Value> src_indices;
-  SmallVector<int64_t> src_static_sizes;
-  SmallVector<AffineExpr> map_results;
-  src_indices.reserve(static_cast<size_t>(input_rank));
-  src_static_sizes.reserve(static_cast<size_t>(input_rank));
-  map_results.reserve(static_cast<size_t>(input_rank));
+  for (auto [slot, input] : llvm::enumerate(inputs)) {
+    int64_t input_rank = input.memref_type.getRank();
+    SmallVector<Value> src_indices;
+    SmallVector<int64_t> src_static_sizes;
+    SmallVector<AffineExpr> map_results;
+    src_indices.reserve(static_cast<size_t>(input_rank));
+    src_static_sizes.reserve(static_cast<size_t>(input_rank));
+    map_results.reserve(static_cast<size_t>(input_rank));
 
-  // dim-0: batch/local slot.
-  src_indices.push_back(local_slot_idx);
-  src_static_sizes.push_back(1);
-  map_results.push_back(getAffineDimExpr(0, b.getContext()));
+    // dim-0: batch/local slot.
+    src_indices.push_back(local_slot_idx);
+    src_static_sizes.push_back(1);
+    map_results.push_back(getAffineDimExpr(0, b.getContext()));
 
-  // dims 1..rank-1.
-  for (int64_t i = 1; i < input_rank; ++i) {
-    int64_t input_dim = i - 1;
-    auto it = llvm::find(input_dims, input_dim);
-    unsigned dim_idx = static_cast<unsigned>(i);
-    if (it != input_dims.end()) {
-      size_t j = static_cast<size_t>(it - input_dims.begin());
-      src_indices.push_back(dim_ivs[j]);
-      src_static_sizes.push_back(chunk_sizes[j]);
-      // iv_j * chunk_size[j]: constant multiplication stays in the map.
-      map_results.push_back(getAffineDimExpr(dim_idx, b.getContext()) *
-                            chunk_sizes[j]);
-    } else {
-      src_indices.push_back(c0);
-      src_static_sizes.push_back(input_memref_type.getDimSize(i));
-      map_results.push_back(getAffineDimExpr(dim_idx, b.getContext()));
+    // dims 1..rank-1.
+    for (int64_t i = 1; i < input_rank; ++i) {
+      int64_t input_dim = i - 1;
+      auto it = llvm::find(input.input_dims, input_dim);
+      unsigned dim_idx = static_cast<unsigned>(i);
+      if (it != input.input_dims.end()) {
+        size_t j = static_cast<size_t>(it - input.input_dims.begin());
+        src_indices.push_back(dim_ivs[j]);
+        src_static_sizes.push_back(chunk_sizes[j]);
+        // iv_j * chunk_size[j]: constant multiplication stays in the map.
+        map_results.push_back(getAffineDimExpr(dim_idx, b.getContext()) *
+                              chunk_sizes[j]);
+      } else {
+        src_indices.push_back(c0);
+        src_static_sizes.push_back(input.memref_type.getDimSize(i));
+        map_results.push_back(getAffineDimExpr(dim_idx, b.getContext()));
+      }
     }
-  }
 
-  AffineMap input_map =
-      AffineMap::get(static_cast<unsigned>(input_rank),
-                     /*symbolCount=*/0, map_results, b.getContext());
+    AffineMap input_map =
+        AffineMap::get(static_cast<unsigned>(input_rank),
+                       /*symbolCount=*/0, map_results, b.getContext());
 
-  // Transfer the input chunk into each in-slot.
-  for (unsigned i = 0; i < cfg.in_slot_types.size(); ++i) {
-    Value fifo_in_slot = slots_.inSlot(i);
+    Value fifo_in_slot = slots_.inSlot(static_cast<unsigned>(slot));
     auto fifo_type = cast<ktdf::FifoSlotType>(fifo_in_slot.getType());
     ktdf::DataTransferOp::create(
-        b, loc_, input_memref, input_map, src_indices, src_static_sizes,
+        b, loc_, input.memref, input_map, src_indices, src_static_sizes,
         fifo_in_slot, AffineMap{}, ValueRange{},
         ArrayRef<int64_t>{static_cast<int64_t>(fifo_type.getNumElements())});
   }
@@ -470,11 +477,10 @@ void StageFactory::buildLoadStage(
   }
 }
 
-void StageFactory::buildComputeStage(Value condition,
-                                     RankedTensorType chunk_input_tensor_type,
-                                     RankedTensorType output_tensor_type,
-                                     linalg::GenericOp generic_op,
-                                     const ChunkPipelineConfig& cfg) {
+void StageFactory::buildComputeStage(
+    Value condition, ArrayRef<RankedTensorType> chunk_input_types,
+    RankedTensorType output_tensor_type, linalg::GenericOp generic_op,
+    const ChunkPipelineConfig& cfg) {
   // token 0:          Load → Compute (depends_in).
   // token n_tokens-1: Compute → Store (depends_out).
   auto stage = ktdf::StageOp::create(
@@ -486,12 +492,20 @@ void StageFactory::buildComputeStage(Value condition,
   }
 
   OpBuilder b(stage.getBody(), stage.getBody()->end());
+  assert(static_cast<int64_t>(chunk_input_types.size()) ==
+             generic_op.getNumDpsInputs() &&
+         chunk_input_types.size() == cfg.in_slot_types.size() &&
+         "one chunk type and one in-slot per input");
 
-  // Read the input chunk unconditionally.
-  auto in_tensor = ktdf::ReadFromFifoOp::create(
-      b, loc_, chunk_input_tensor_type, slots_.inSlot(0));
+  // Read each input's chunk unconditionally, from its in-slot.
+  IRMapping mapping;
+  for (auto [i, chunk_type] : llvm::enumerate(chunk_input_types)) {
+    auto in_tensor = ktdf::ReadFromFifoOp::create(
+        b, loc_, chunk_type, slots_.inSlot(static_cast<unsigned>(i)));
+    mapping.map(generic_op.getInputs()[i], in_tensor.getResult());
+  }
 
-  // First linalg.generic: reduce the input chunk into a fresh tensor.empty.
+  // First linalg.generic: reduce the input chunks into a fresh tensor.empty.
   // This is always computed; the conditional below determines whether to
   // accumulate it against a prior partial result.
   Value empty_tensor =
@@ -522,8 +536,6 @@ void StageFactory::buildComputeStage(Value condition,
     empty_tensor = seed_if.getResult(0);
   }
   {
-    IRMapping mapping;
-    mapping.map(generic_op.getInputs().front(), in_tensor.getResult());
     mapping.map(generic_op.getOutputs().front(), empty_tensor);
     empty_tensor =
         cast<linalg::GenericOp>(b.clone(*generic_op.getOperation(), mapping))
@@ -653,10 +665,11 @@ auto StageFactory::findStoreStage(ktdf::PipelineOp pipeline,
 }
 
 auto StageFactory::findLoadTransfer(ktdf::StageOp load_stage,
-                                    linalg::GenericOp generic_op)
+                                    linalg::GenericOp generic_op,
+                                    unsigned input)
     -> std::pair<ktdf::DataTransferOp, ktdf::ReadFromFifoOp> {
   auto read_from_fifo =
-      generic_op.getInputs().front().getDefiningOp<ktdf::ReadFromFifoOp>();
+      generic_op.getInputs()[input].getDefiningOp<ktdf::ReadFromFifoOp>();
   if (!read_from_fifo) return {nullptr, nullptr};
 
   Value fifo_in = read_from_fifo.getFifoSlot();

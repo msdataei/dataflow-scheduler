@@ -24,15 +24,22 @@
 // outermost reduction dimension, each step absorbs gcd(dim_size, remaining)
 // into that dimension and passes remaining/gcd inward.  Dimensions with a
 // symbolic (dynamic) size are skipped.  The SIMD dims are never chunked —
-// the reduction dims behind the trailing input axes that hold one SIMD vector
-// (the default compute unit's vector lanes) are excluded before distribution
-// begins.  The SIMD dims can span several axes, e.g. [..., 32, 2] for a
-// 64-element SIMD vector.
+// the reduction dims behind the trailing axes of any input that hold one SIMD
+// vector (the default compute unit's vector lanes) are excluded before
+// distribution begins.  The SIMD dims can span several axes, e.g. [..., 32, 2]
+// for a 64-element SIMD vector.  The threshold budgets the bytes of every
+// input of a chunk together.
 //
 // When --num-chunks is given explicitly, multi-dim chunking is applied using
 // one value per reduction dimension (in iterator-type order); one nested
 // scf.for is emitted per dim; dims with chunk count 1 produce no loop.  The
-// counts must not split a SIMD vector: each chunk holds whole SIMD vectors.
+// counts must not split a SIMD vector of any input: each chunk holds whole SIMD
+// vectors.
+//
+// A reduction may have several inputs.  Each is chunked along the dims its
+// chunked loop dims index, through its own indexing map, and gets an in-slot
+// of its own.  Every chunked loop dim must index every input; an input that
+// would stay whole (a broadcast operand) is rejected.
 //
 // The pass operates on the shape produced by StageCoarsening.  It expects a
 // top-level ktdf.pipeline with three sibling stages:
@@ -60,11 +67,12 @@
 // First-vs-rest accumulation behaviour is selected at runtime via
 // %condition = AND(iv_j == 0 for all active chunk loop IVs):
 //
-//   Load stage   : transfers the current input chunk slice (memref → fifo_in).
+//   Load stage   : transfers each input's current chunk slice (memref →
+//                  fifo_in of that input).
 //                  When !condition, also transfers the partial accumulator
 //                  (local memory output buffer → fifo_partial) so the
 //                  Compute stage can read it back.
-//   Compute stage: unconditionally reads fifo_in and runs a first
+//   Compute stage: unconditionally reads every fifo_in and runs a first
 //                  linalg.generic into tensor.empty.  Then branches on
 //                  condition:
 //                    then (first iter): yield first generic result.
@@ -85,6 +93,7 @@
 #include <mlir/Dialect/Linalg/IR/LinalgInterfaces.h>
 
 #include <memory>
+#include <optional>
 
 #include "dataflow-scheduler/Dialect/KTDF/Analysis/ReductionChunkAnalysis.h"
 #include "dataflow-scheduler/Dialect/KTDF/Transforms/Passes.h"
@@ -92,12 +101,14 @@
 #include "dataflow-scheduler/Dialect/KTDF/Utils/Utils.h"
 #include "dataflow-scheduler/Transforms/Utils/Utils.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/Support/DebugLog.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "mlir/Pass/Pass.h"
 
 #define PASS_NAME "reduction-dim-chunking"
@@ -156,6 +167,47 @@ static bool splitsSimdVector(linalg::GenericOp generic_op,
   for (unsigned inner : simd_dims.drop_back())
     chunk_elements *= loop_ranges[inner];
   return chunk_elements % simd_elements != 0;
+}
+
+// ---------------------------------------------------------------------------
+// Helper: the input dim each of `loop_dims` indexes, per DPS input of
+// `generic_op`: result[i][j] is the dim of input i that loop dim loop_dims[j]
+// indexes.  Each input is cut along dims of its own, since the inputs of one
+// reduction need not be indexed alike (e.g. `k` is the trailing axis of
+// A[m, k] and the leading one of B[k, n]).
+//
+// Fails, with the reason appended to `emit_error()`, when an input is not
+// indexed by a projected permutation, or when a loop dim does not index every
+// input: an input that would stay whole while the others are chunked (a
+// broadcast operand) is not supported.
+// ---------------------------------------------------------------------------
+static FailureOr<SmallVector<SmallVector<unsigned>>> mapChunkDimsToInputs(
+    linalg::GenericOp generic_op, ArrayRef<unsigned> loop_dims,
+    function_ref<InFlightDiagnostic()> emit_error) {
+  SmallVector<SmallVector<unsigned>> inputs_dims;
+  for (OpOperand* input : generic_op.getDpsInputOperands()) {
+    const unsigned operand = input->getOperandNumber();
+    AffineMap input_map = generic_op.getMatchingIndexingMap(input);
+    if (!input_map.isProjectedPermutation()) {
+      emit_error() << "input " << operand
+                   << " of the reduction is not indexed by a projected "
+                      "permutation, so its chunk cannot be sliced";
+      return failure();
+    }
+
+    SmallVector<unsigned>& input_dims = inputs_dims.emplace_back();
+    for (unsigned dim : loop_dims) {
+      std::optional<unsigned> input_dim = input_map.getResultPosition(
+          getAffineDimExpr(dim, generic_op.getContext()));
+      if (!input_dim) {
+        emit_error() << "reduction loop dim " << dim << " does not index input "
+                     << operand << ", so it cannot be chunked";
+        return failure();
+      }
+      input_dims.push_back(*input_dim);
+    }
+  }
+  return inputs_dims;
 }
 
 // ---------------------------------------------------------------------------
@@ -274,27 +326,38 @@ struct ReductionDimChunkingPass
     ReductionChunkResult reduction_chunk;
 
     // Chunk sizes are chosen in loop space; rewriteComputeStage maps each
-    // chunked loop dim to the first-input dim it indexes.
+    // chunked loop dim to the dim it indexes in each input.
     generic_op.getReductionDims(reduction_chunk.reduction_dims);
 
-    // The SIMD dims: the reduction dims behind the trailing input axes that
-    // hold one SIMD vector. They are reduced in place, so never chunked.
-    const int64_t simd_elements = scheduler::getVectorLanes(
-        cast<ShapedType>(generic_op.getInputs().front().getType())
-            .getElementType(),
-        compute_);
-    FailureOr<SmallVector<unsigned>> found_simd_dims = findReductionSimdDims(
-        generic_op, simd_elements,
-        [&] { return generic_op.emitError(PASS_NAME) << ": "; });
-    if (failed(found_simd_dims)) return failure();
-    const SmallVector<unsigned>& simd_dims = *found_simd_dims;
+    // The SIMD dims of each input: the reduction dims behind its trailing
+    // axes that hold one SIMD vector of its element type. They are reduced in
+    // place, so never chunked across a SIMD vector. The inputs need not agree,
+    // since each has trailing axes of its own under its own map; simd_dims is
+    // their union.
+    struct InputSimdDims {
+      SmallVector<unsigned> dims;  // innermost first
+      int64_t elements;            // elements in one SIMD vector
+    };
+    SmallVector<InputSimdDims> input_simd_dims;
+    SmallVector<unsigned> simd_dims;
+    for (OpOperand* input : generic_op.getDpsInputOperands()) {
+      const int64_t simd_elements = scheduler::getVectorLanes(
+          mlir::getElementTypeOrSelf(input->get().getType()), compute_);
+      FailureOr<SmallVector<unsigned>> found_simd_dims = findReductionSimdDims(
+          *input, simd_elements,
+          [&] { return generic_op.emitError(PASS_NAME) << ": "; });
+      if (failed(found_simd_dims)) return failure();
+      for (unsigned dim : *found_simd_dims)
+        if (!llvm::is_contained(simd_dims, dim)) simd_dims.push_back(dim);
+      input_simd_dims.push_back({std::move(*found_simd_dims), simd_elements});
+    }
 
     if (numChunks.empty()) {
       // Auto-infer via analysis — GCD-based outer-to-inner chunking.
 
-      // Collect all reduction dims, excluding the SIMD ones. They index
-      // the trailing input axes, which under a non-identity map are not
-      // necessarily the innermost loop dims.
+      // Collect all reduction dims, excluding the SIMD ones of every input.
+      // They index the trailing input axes, which under a non-identity map
+      // are not necessarily the innermost loop dims.
       llvm::erase_if(reduction_chunk.reduction_dims, [&](unsigned dim) {
         return llvm::is_contained(simd_dims, dim);
       });
@@ -359,7 +422,10 @@ struct ReductionDimChunkingPass
         }
         unsigned nchunk = numChunks[j];
         if (nchunk > 1 &&
-            splitsSimdVector(generic_op, simd_dims, dim, nchunk, simd_elements))
+            llvm::any_of(input_simd_dims, [&](const InputSimdDims& simd) {
+              return splitsSimdVector(generic_op, simd.dims, dim, nchunk,
+                                      simd.elements);
+            }))
           return inner_pipeline.emitError(PASS_NAME)
                  << ": num-chunks gives " << nchunk
                  << " chunks to reduction dim " << dim
@@ -408,24 +474,16 @@ struct ReductionDimChunkingPass
       return success();
     }
 
-    // Mapping a loop dim to the input dim it indexes needs a projected
-    // permutation.  Checked only once a chunk is needed, so that a reduction
-    // that is left as it is (e.g. a small convolution) is not rejected.
-    AffineMap input_map =
-        generic_op.getMatchingIndexingMap(generic_op.getDpsInputOperand(0));
-    if (!input_map.isProjectedPermutation())
-      return inner_pipeline.emitError(PASS_NAME)
-             << ": the first input of the reduction is not indexed by a "
-                "projected permutation, so its chunk cannot be sliced";
-
-    // The rewrite can chunk a single input. With more inputs the others would
-    // stay whole while the reduction reads them chunk by chunk, so the pass
-    // rejects the reduction instead of transforming it.
-    if (generic_op.getNumDpsInputs() != 1)
-      return generic_op.emitError(PASS_NAME)
-             << ": a reduction with " << generic_op.getNumDpsInputs()
-             << " inputs is not supported; the pass can chunk only a "
-                "single input";
+    // Each input is chunked along the dims its chunked loop dims index, which
+    // needs a projected permutation for every input, and every chunked loop
+    // dim to index every input.  Checked only once a chunk is needed, so that
+    // a reduction that is left as it is (e.g. a small convolution) is not
+    // rejected.
+    FailureOr<SmallVector<SmallVector<unsigned>>> inputs_dims =
+        mapChunkDimsToInputs(generic_op, reduction_chunk.reduction_dims, [&] {
+          return inner_pipeline.emitError(PASS_NAME) << ": ";
+        });
+    if (failed(inputs_dims)) return failure();
 
     // The rewrite carries one partial result from chunk to chunk.
     if (generic_op.getNumDpsInits() != 1)
@@ -446,7 +504,7 @@ struct ReductionDimChunkingPass
 
     return rewriteComputeStage(inner_pipeline, load_stage, compute_stage,
                                store_stage, generic_op,
-                               reduction_chunk.reduction_dims,
+                               reduction_chunk.reduction_dims, *inputs_dims,
                                reduction_chunk.chunk_sizes, per_dim_num_chunks);
   }
 
@@ -477,6 +535,7 @@ struct ReductionDimChunkingPass
       ktdf::PipelineOp inner_pipeline, ktdf::StageOp load_stage,
       ktdf::StageOp compute_stage, ktdf::StageOp store_stage,
       linalg::GenericOp generic_op, ArrayRef<unsigned> reduction_dims,
+      ArrayRef<SmallVector<unsigned>> inputs_dims,
       ArrayRef<int64_t> chunk_sizes, ArrayRef<int64_t> per_dim_num_chunks) {
     MLIRContext* context = inner_pipeline.getContext();
     IRRewriter rewriter(context);
@@ -486,28 +545,58 @@ struct ReductionDimChunkingPass
     // Step 1: Trace dataflow to discover the source/destination memrefs and
     // the original FIFO slot types.
     //
-    // Input path:
-    //   input_memref → DataTransferOp → fifo_in → ReadFromFifoOp
-    //               → generic.ins[0]
+    // Input path, for each input i:
+    //   input_memref_i → DataTransferOp → fifo_in_i → ReadFromFifoOp
+    //                  → generic.ins[i]
     //
     // Output path:
     //   generic.result(0) → WriteToFifoOp → fifo_out
     //               → DataTransferOp → partial_memref
+    //
+    // Each input is cut along the input dims its chunked loop dims index
+    // (inputs_dims[i]): loop dims and input dims only coincide under an
+    // identity map, and the inputs of one reduction need not be indexed alike.
     // ------------------------------------------------------------------
-    auto [load_transfer, read_from_fifo] =
-        StageFactory::findLoadTransfer(load_stage, generic_op);
-    if (!read_from_fifo) {
-      inner_pipeline.emitError(
-          PASS_NAME ": generic input is not produced by read_from_fifo");
-      return failure();
+    SmallVector<ChunkLoadInput> load_inputs;
+    SmallVector<RankedTensorType> chunk_input_types;
+    SmallVector<ktdf::FifoSlotType> in_fifo_types;
+    for (auto [i, input_dims] : llvm::enumerate(inputs_dims)) {
+      auto [load_transfer, read_from_fifo] = StageFactory::findLoadTransfer(
+          load_stage, generic_op, static_cast<unsigned>(i));
+      if (!read_from_fifo)
+        return inner_pipeline.emitError(PASS_NAME)
+               << ": generic input " << i
+               << " is not produced by read_from_fifo";
+      if (!load_transfer)
+        return inner_pipeline.emitError(PASS_NAME)
+               << ": no memref-to-fifo transfer in the load stage feeding the "
+                  "fifo_in slot of generic input "
+               << i;
+      auto in_fifo_type =
+          dyn_cast<ktdf::FifoSlotType>(read_from_fifo.getFifoSlot().getType());
+      if (!in_fifo_type)
+        return inner_pipeline.emitError(PASS_NAME)
+               << ": could not derive the FIFO slot type of generic input "
+               << i;
+
+      auto input_tensor_type =
+          cast<RankedTensorType>(generic_op.getInputs()[i].getType());
+      Value input_memref = load_transfer.getSource();
+      auto input_memref_type = cast<MemRefType>(input_memref.getType());
+
+      // Per-chunk input tensor type: chunked input dims replaced with
+      // chunk_sizes.
+      SmallVector<int64_t> chunk_input_shape(input_tensor_type.getShape());
+      for (auto [input_dim, chunk_size] :
+           llvm::zip_equal(input_dims, chunk_sizes))
+        chunk_input_shape[input_dim] = chunk_size;
+      auto chunk_input_type = RankedTensorType::get(
+          chunk_input_shape, input_tensor_type.getElementType());
+
+      load_inputs.push_back({input_memref, input_memref_type, input_dims});
+      chunk_input_types.push_back(chunk_input_type);
+      in_fifo_types.push_back(in_fifo_type);
     }
-    if (!load_transfer) {
-      inner_pipeline.emitError(PASS_NAME
-                               ": no memref-to-fifo transfer feeding "
-                               "the generic's fifo_in slot in load stage");
-      return failure();
-    }
-    Value input_memref = load_transfer.getSource();
 
     auto [store_transfer, write_to_fifo] =
         StageFactory::findStoreTransfer(compute_stage, store_stage, generic_op);
@@ -525,48 +614,14 @@ struct ReductionDimChunkingPass
     Value partial_memref = store_transfer.getDestination();
     auto output_memref_type = cast<MemRefType>(partial_memref.getType());
 
-    auto in_fifo_type =
-        dyn_cast<ktdf::FifoSlotType>(read_from_fifo.getFifoSlot().getType());
     auto out_fifo_type =
         dyn_cast<ktdf::FifoSlotType>(write_to_fifo.getFifoSlot().getType());
-    if (!in_fifo_type || !out_fifo_type) {
+    if (!out_fifo_type) {
       inner_pipeline.emitError(
           PASS_NAME
-          ": could not derive input/output FIFO slot types "
-          "from compute stage");
+          ": could not derive the output FIFO slot type from compute stage");
       return failure();
     }
-
-    // The chunk is cut from the first input, along the input dim each chunked
-    // loop dim indexes. Loop dims and input dims only coincide under an
-    // identity map, so find them through the indexing map of the input.
-    AffineMap input_map =
-        generic_op.getMatchingIndexingMap(generic_op.getDpsInputOperand(0));
-    assert(input_map.isProjectedPermutation() &&
-           "caller checks the input map is a projected permutation");
-    SmallVector<unsigned> input_dims;
-    for (unsigned dim : reduction_dims) {
-      auto input_dim =
-          input_map.getResultPosition(rewriter.getAffineDimExpr(dim));
-      if (!input_dim)
-        return inner_pipeline.emitError(PASS_NAME)
-               << ": reduction loop dim " << dim
-               << " does not index the first input, so it cannot be chunked";
-      input_dims.push_back(*input_dim);
-    }
-
-    // Per-chunk input tensor type: chunked input dims replaced with
-    // chunk_sizes.
-    auto orig_input_tensor_type =
-        cast<RankedTensorType>(generic_op.getInputs().front().getType());
-    SmallVector<int64_t> chunk_input_shape(
-        orig_input_tensor_type.getShape().begin(),
-        orig_input_tensor_type.getShape().end());
-    for (auto [input_dim, chunk_size] :
-         llvm::zip_equal(input_dims, chunk_sizes))
-      chunk_input_shape[input_dim] = chunk_size;
-    auto chunk_input_tensor_type = RankedTensorType::get(
-        chunk_input_shape, orig_input_tensor_type.getElementType());
 
     // Output tensor type (unchanged).
     auto output_tensor_type =
@@ -588,12 +643,15 @@ struct ReductionDimChunkingPass
     // ------------------------------------------------------------------
     rewriter.setInsertionPoint(inner_pipeline);
 
-    auto input_memref_type = cast<MemRefType>(input_memref.getType());
-    int64_t chunk_fifo_elements = chunk_input_tensor_type.getNumElements();
-
-    auto chunk_in_fifo_type = ktdf::FifoSlotType::get(
-        context, in_fifo_type.getSrc(), in_fifo_type.getDest(),
-        chunk_fifo_elements, in_fifo_type.getElementType());
+    // One in-slot per input, holding one chunk of it, between the endpoints
+    // of the input's original FIFO.
+    SmallVector<ktdf::FifoSlotType> chunk_in_fifo_types;
+    for (auto [in_fifo_type, chunk_input_type] :
+         llvm::zip_equal(in_fifo_types, chunk_input_types)) {
+      chunk_in_fifo_types.push_back(ktdf::FifoSlotType::get(
+          context, in_fifo_type.getSrc(), in_fifo_type.getDest(),
+          chunk_input_type.getNumElements(), in_fifo_type.getElementType()));
+    }
 
     // Applicable-units attributes from original stages.
     auto load_units = load_stage.getApplicableUnitsAttr();
@@ -611,6 +669,17 @@ struct ReductionDimChunkingPass
              << ": reduction needs chunking, but its pipeline is not nested in "
                 "a batch scf.for, so there is no index to chunk against";
     Value batch_iv = batch_for.getInductionVar();
+
+    // The Load stage reads tensor dim d of each input from memref dim d + 1,
+    // behind the batch/local slot dim the batch IV indexes.
+    for (auto [i, input, chunk_input_type] :
+         llvm::enumerate(load_inputs, chunk_input_types)) {
+      if (input.memref_type.getRank() != chunk_input_type.getRank() + 1)
+        return inner_pipeline.emitError(PASS_NAME)
+               << ": the source buffer of generic input " << i
+               << " does not hold the input behind a batch dim, so its chunk "
+                  "cannot be sliced";
+    }
 
     // Materialise per-dim upper-bound constants before the outermost loop.
     // These are index-typed scf.for bounds and must live at the scf.for
@@ -680,35 +749,36 @@ struct ReductionDimChunkingPass
                         phase_pipeline.getBody()->end());
 
     // partial_fifo_type carries output-tensor-sized elements in the
-    // Load → Compute direction (same src/dest endpoints as fifo_in).
+    // Load → Compute direction (same src/dest endpoints as the first input's
+    // fifo_in).
     auto partial_fifo_type = ktdf::FifoSlotType::get(
-        context, in_fifo_type.getSrc(), in_fifo_type.getDest(),
-        out_fifo_type.getNumElements(), out_fifo_type.getElementType());
+        context, in_fifo_types.front().getSrc(),
+        in_fifo_types.front().getDest(), out_fifo_type.getNumElements(),
+        out_fifo_type.getElementType());
 
     StageFactory factory(pipe_bldr, loc, batch_iv, load_units, compute_units,
                          store_units);
 
     // Describe the FIFO slot layout and token count for this chunk pipeline:
-    //   in-slot  0  (chunk_in_fifo_type) : input chunk,  Load → Compute
-    //   partial-slot 0 (partial_fifo_type): partial accum, Load → Compute
-    //                                       (non-first iterations only)
-    //   out-slot 0  (out_fifo_type)      : reduction result, Compute → Store
-    //   token 0                          : Load signals Compute
-    //   token 1                          : Compute signals Store
+    //   in-slot i  (chunk_in_fifo_types[i]): chunk of input i, Load → Compute
+    //   partial-slot 0 (partial_fifo_type) : partial accum, Load → Compute
+    //                                        (non-first iterations only)
+    //   out-slot 0 (out_fifo_type)         : reduction result, Compute → Store
+    //   token 0                            : Load signals Compute
+    //   token 1                            : Compute signals Store
     ChunkPipelineConfig cfg;
-    cfg.in_slot_types = {chunk_in_fifo_type};
+    cfg.in_slot_types = chunk_in_fifo_types;
     cfg.partial_slot_types = {partial_fifo_type};
     cfg.out_slot_types = {out_fifo_type};
     cfg.n_tokens = 2;
 
     factory.setSlots(factory.buildFifoPrivate(cfg));
 
-    factory.buildLoadStage(condition, input_memref, input_memref_type,
-                           partial_memref, output_memref_type, input_dims,
-                           chunk_sizes, dim_ivs, cfg);
+    factory.buildLoadStage(condition, load_inputs, partial_memref,
+                           output_memref_type, chunk_sizes, dim_ivs, cfg);
 
-    factory.buildComputeStage(condition, chunk_input_tensor_type,
-                              output_tensor_type, generic_op, cfg);
+    factory.buildComputeStage(condition, chunk_input_types, output_tensor_type,
+                              generic_op, cfg);
 
     factory.buildStoreStage(partial_memref, cfg);
 

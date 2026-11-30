@@ -20,9 +20,12 @@
 // a per-chunk byte budget, determine the minimum number of sequential chunks
 // needed so that each chunk fits within the budget.
 //
-// The analysis inspects the static element type and shape of the first input
-// tensor.  It finds the smallest integer N ≥ 1 such that:
+// The analysis inspects the static element type and shape of every input
+// tensor.  One chunk of each input is loaded at once, into slots that share
+// one local memory budget, so their bytes are summed.  It finds the smallest
+// integer N ≥ 1 such that:
 //   (total_input_bytes / N) ≤ chunk_size_threshold
+// where total_input_bytes is the sum over all inputs.
 //
 // If no such N exists (e.g. the tensor has dynamic dimensions, or the
 // threshold is smaller than a single-element chunk) the result is
@@ -67,12 +70,13 @@ struct ReductionChunkResult {
 };
 
 /// Analyse a linalg.generic and return chunking parameters so that each chunk
-/// fits within `chunk_size_threshold` bytes.
+/// fits within `chunk_size_threshold` bytes, counting all of its inputs
+/// together.
 ///
 /// Returns std::nullopt when:
 ///   - the generic has no reduction iterators
-///   - the first input tensor has a dynamic dimension
-///   - the element type has no fixed bit-width (e.g. index type)
+///   - an input is not a ranked tensor, or has a dynamic dimension
+///   - an input's element type has no fixed bit-width (e.g. index type)
 ///   - no valid N ≤ product-of-reduction-dim-sizes satisfies both constraints
 ///
 /// \param generic_op        The linalg.generic to analyse.
@@ -104,8 +108,9 @@ std::optional<ReductionChunkResult> analyzeReductionChunks(
 ///                        dim's size is its static loop range.
 /// \param reduction_dims  Chunkable reduction loop dims, outermost first.
 ///                        Dynamic dimensions are skipped.
-/// \param simd_dims       The loop dims behind the trailing input axes that
-///                        hold one SIMD vector (see findReductionSimdDims).
+/// \param simd_dims       The SIMD dims of every input: the loop dims behind
+///                        the trailing axes of any input that hold one SIMD
+///                        vector (see findReductionSimdDims).
 /// \param chunk_size      The chunk count to distribute (must be ≥ 1).
 std::optional<llvm::SmallVector<int64_t>> computeChunkDims(
     linalg::GenericOp generic_op, llvm::ArrayRef<unsigned> reduction_dims,
