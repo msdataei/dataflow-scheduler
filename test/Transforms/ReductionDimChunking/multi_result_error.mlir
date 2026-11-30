@@ -1,17 +1,13 @@
 // RUN: dataflow-scheduler-opt --reduction-dim-chunking="num-chunks=4" %s -verify-diagnostics
 
-// Chunking reduces each chunk on its own and merges a chunk's result into the
-// partial result of the chunks before it by reapplying the reduction body.
-// That is only the reduction when the body is a single associative and
-// commutative op over the input element and the accumulator.  A sum of squares,
-// acc + x * x, would square the partial result too when merging, so it is
-// rejected and left untransformed.
+// The rewrite carries one partial result from chunk to chunk, so a reduction
+// that accumulates two results, here a sum and a sum of squares, is rejected.
 
 #in  = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
 #out = affine_map<(d0, d1, d2) -> (d0, d2)>
 module {
   ktdf_arch.device @sample_device import("../../Dialect/KTDFArch/sample_device.mlir")
-  func.func @sum_of_squares(%src: memref<2x1x256x64xf16, "L1">, %dst: memref<2x1x64xf16, "L1">) {
+  func.func @two_results(%src: memref<2x1x256x64xf16, "L1">, %dst: memref<2x1x64xf16, "L1">) {
     %c0 = arith.constant 0 : index
     %c1 = arith.constant 1 : index
     %c2 = arith.constant 2 : index
@@ -30,14 +26,16 @@ module {
         ktdf.stage depends_in(%p#2) depends_out(%p#3) {
           %x = ktdf.read_from_fifo %p#0 : <"L1LU" -> "SFU", 16384xf16> -> tensor<1x256x64xf16>
           %e = tensor.empty() : tensor<1x64xf16>
-          // expected-error @below {{reduction-dim-chunking: the reduction body is not a single associative and commutative op over the input element and the accumulator, so its chunks cannot be merged}}
-          %r = linalg.generic {indexing_maps = [#in, #out], iterator_types = ["parallel", "reduction", "parallel"]} ins(%x : tensor<1x256x64xf16>) outs(%e : tensor<1x64xf16>) {
-          ^bb0(%a: f16, %acc: f16):
+          %e2 = tensor.empty() : tensor<1x64xf16>
+          // expected-error @below {{reduction-dim-chunking: a reduction with 2 results is not supported; the pass can chunk only a single result}}
+          %r:2 = linalg.generic {indexing_maps = [#in, #out, #out], iterator_types = ["parallel", "reduction", "parallel"]} ins(%x : tensor<1x256x64xf16>) outs(%e, %e2 : tensor<1x64xf16>, tensor<1x64xf16>) {
+          ^bb0(%a: f16, %acc: f16, %acc2: f16):
+            %s = arith.addf %a, %acc : f16
             %sq = arith.mulf %a, %a : f16
-            %s = arith.addf %sq, %acc : f16
-            linalg.yield %s : f16
-          } -> tensor<1x64xf16>
-          ktdf.write_to_fifo %r, %p#1 : tensor<1x64xf16>, <"SFU" -> "L1SU", 64xf16>
+            %q = arith.addf %sq, %acc2 : f16
+            linalg.yield %s, %q : f16, f16
+          } -> (tensor<1x64xf16>, tensor<1x64xf16>)
+          ktdf.write_to_fifo %r#0, %p#1 : tensor<1x64xf16>, <"SFU" -> "L1SU", 64xf16>
         } {applicable_units = ["SFU"]}
         ktdf.stage depends_in(%p#3) depends_out(none) {
           ktdf.data_transfer from %p#1 size [64] to %dst[%b, 0, 0] size [1, 1, 64] : !ktdf.fifo.slot<"SFU" -> "L1SU", 64xf16>, memref<2x1x64xf16, "L1">
