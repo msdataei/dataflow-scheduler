@@ -216,6 +216,26 @@ FailureOr<ReductionCombiner> findReductionCombiner(
   Block* body = generic.getBody();
   auto yield = cast<linalg::YieldOp>(body->getTerminator());
   Operation* accumulates = yield.getOperand(result).getDefiningOp();
+  BlockArgument running = generic.getMatchingBlockArgument(
+      generic.getDpsInitOperand(static_cast<int64_t>(result)));
+
+  // math.fma(x, y, acc), the body of a contraction, accumulates x * y with an
+  // addf: that is its combiner, over the accumulator and the product.
+  if (auto fma = dyn_cast_if_present<math::FmaOp>(accumulates);
+      fma && fma->getBlock() == body) {
+    if (fma.getC() != running) {
+      fail() << "is not accumulated over the value running through it";
+      return failure();
+    }
+    if (dependsOnAccumulator(generic, fma.getA()) ||
+        dependsOnAccumulator(generic, fma.getB())) {
+      fail() << "accumulates a value that depends on an accumulator, not on "
+                "the inputs alone";
+      return failure();
+    }
+    return ReductionCombiner{fma, /*running_operand=*/2, /*through=*/nullptr};
+  }
+
   if (accumulates == nullptr || accumulates->getBlock() != body ||
       !isa<arith::AddFOp, arith::AddIOp, arith::MulFOp, arith::MulIOp,
            arith::MaximumFOp, arith::MinimumFOp, arith::MaxNumFOp,
@@ -226,8 +246,6 @@ FailureOr<ReductionCombiner> findReductionCombiner(
     return failure();
   }
 
-  BlockArgument running = generic.getMatchingBlockArgument(
-      generic.getDpsInitOperand(static_cast<int64_t>(result)));
   std::optional<unsigned> running_operand =
       findRunningOperand(accumulates, running);
   if (!running_operand) {
@@ -291,6 +309,14 @@ void buildReductionMergeBody(linalg::GenericOp src, linalg::GenericOp merge) {
 
     Value partial = body->getArgument(r);
     Value carried = body->getArgument(results + r);
+
+    // A math.fma accumulates with an addf, so the partial results are merged
+    // with one: the product has been taken already.
+    if (auto fma = dyn_cast<math::FmaOp>(combiner->accumulates)) {
+      accumulated.push_back(arith::AddFOp::create(
+          builder, fma.getLoc(), partial, carried, fma.getFastmathAttr()));
+      continue;
+    }
 
     // Stand-ins are built in operand order, and each keeps its side: the
     // carried result runs where the accumulator ran.

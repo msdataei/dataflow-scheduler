@@ -115,13 +115,10 @@ std::optional<ReductionChunkResult> mlir::ktdf::analyzeReductionChunks(
 
 std::optional<llvm::SmallVector<int64_t>> mlir::ktdf::computeChunkDims(
     linalg::GenericOp generic_op, llvm::ArrayRef<unsigned> reduction_dims,
-    llvm::ArrayRef<unsigned> simd_dims, int64_t chunk_size) {
+    int64_t chunk_size,
+    llvm::function_ref<bool(unsigned dim, int64_t num_chunks)>
+        splits_simd_vector) {
   assert(chunk_size >= 1 && "chunk_size must be >= 1");
-  assert(llvm::none_of(reduction_dims,
-                       [&](unsigned dim) {
-                         return llvm::is_contained(simd_dims, dim);
-                       }) &&
-         "a SIMD reduction dim must not be chunked");
 
   const auto loop_ranges = generic_op.getStaticLoopRanges();
   llvm::SmallVector<int64_t> new_sizes;
@@ -135,9 +132,15 @@ std::optional<llvm::SmallVector<int64_t>> mlir::ktdf::computeChunkDims(
     // Skip dimensions with a symbolic (dynamic) size.
     if (dim_size == mlir::ShapedType::kDynamic) continue;
 
-    int64_t g = std::gcd(dim_size, remaining);
-    new_sizes[i] = dim_size / g;
-    remaining /= g;
+    // The largest factor of the gcd whose chunks hold whole SIMD vectors.
+    const int64_t g = std::gcd(dim_size, remaining);
+    int64_t factor = g;
+    while (factor > 1 &&
+           (g % factor != 0 || (splits_simd_vector &&
+                                splits_simd_vector(reduction_dims[i], factor))))
+      --factor;
+    new_sizes[i] = dim_size / factor;
+    remaining /= factor;
   }
 
   if (remaining > 1) return std::nullopt;

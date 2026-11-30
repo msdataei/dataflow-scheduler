@@ -329,12 +329,16 @@ def ReductionDimChunkingPass : Pass<"reduction-dim-chunking", "mlir::ModuleOp"> 
     the outermost reduction dimension, each step absorbs gcd(dim_size,
     remaining_chunk) into that dimension and passes remaining/gcd inward.
     Dimensions with a symbolic (dynamic) size are skipped without consuming
-    any of the remaining chunk budget.  The SIMD dimensions are never
-    chunked — the reduction dims behind the trailing dimensions of any input
-    that hold one SIMD vector (as many of its elements as the default compute
-    unit has vector lanes) are excluded before distribution begins.  They can
-    be more than one dimension (e.g. [..., 32, 2] for a 64-element SIMD
-    vector), and differ between inputs indexed by different maps.
+    any of the remaining chunk budget.  The SIMD dimensions — the reduction
+    dims behind the trailing dimensions of any input that hold one SIMD vector
+    (as many of its elements as the default compute unit has vector lanes) —
+    are excluded before distribution begins, except the outermost SIMD
+    dimension of an input: it takes the chunk count last, and only in chunks
+    of whole SIMD vectors.  The SIMD dimensions can be more than one
+    dimension (e.g. [..., 32, 2] for a 64-element SIMD vector), and differ
+    between inputs indexed by different maps.  A contraction is chunked like
+    any other reduction, except one with a broadcast input, which is left as
+    it is.
 
     When num-chunks is specified explicitly, multi-dim chunking is applied:
     one value per reduction dimension (in iterator-type order), one nested

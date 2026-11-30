@@ -23,12 +23,13 @@
 // chunking uses a GCD-based outer-to-inner strategy: starting from the
 // outermost reduction dimension, each step absorbs gcd(dim_size, remaining)
 // into that dimension and passes remaining/gcd inward.  Dimensions with a
-// symbolic (dynamic) size are skipped.  The SIMD dims are never chunked —
-// the reduction dims behind the trailing axes of any input that hold one SIMD
-// vector (the default compute unit's vector lanes) are excluded before
-// distribution begins.  The SIMD dims can span several axes, e.g. [..., 32, 2]
-// for a 64-element SIMD vector.  The threshold budgets the bytes of every
-// input of a chunk together.
+// symbolic (dynamic) size are skipped.  The SIMD dims — the reduction dims
+// behind the trailing axes of any input that hold one SIMD vector (the default
+// compute unit's vector lanes) — are excluded before distribution begins,
+// except the outermost SIMD dim of an input: it takes the chunk count last,
+// and only in chunks of whole SIMD vectors.  The SIMD dims can span several
+// axes, e.g. [..., 32, 2] for a 64-element SIMD vector.  The threshold budgets
+// the bytes of every input of a chunk together.
 //
 // When --num-chunks is given explicitly, multi-dim chunking is applied using
 // one value per reduction dimension (in iterator-type order); one nested
@@ -211,6 +212,21 @@ static FailureOr<SmallVector<SmallVector<unsigned>>> mapChunkDimsToInputs(
 }
 
 // ---------------------------------------------------------------------------
+// Helper: whether `generic_op` has a broadcast input, one that some reduction
+// dim does not index (e.g. `scale` in sum_k(x[b, k, n] * scale[b, n])).
+// ---------------------------------------------------------------------------
+static bool hasBroadcastInput(linalg::GenericOp generic_op) {
+  SmallVector<unsigned> reduction_dims;
+  generic_op.getReductionDims(reduction_dims);
+  return llvm::any_of(generic_op.getDpsInputOperands(), [&](OpOperand* input) {
+    AffineMap input_map = generic_op.getMatchingIndexingMap(input);
+    return llvm::any_of(reduction_dims, [&](unsigned dim) {
+      return !input_map.isFunctionOfDim(dim);
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Pass implementation
 // ---------------------------------------------------------------------------
 struct ReductionDimChunkingPass
@@ -305,10 +321,12 @@ struct ReductionDimChunkingPass
     linalg::GenericOp generic_op = findReductionGenericOp(compute_stage);
     assert(generic_op && "no reduction linalg.generic in compute stage");
 
-    // FIXME: Current implementation leads to invalid IR when processing
-    //        contractions, so skip them for now to allow matmul to pass.
-    if (ktdf::isContraction(generic_op)) {
-      LDBG() << "ignoring contraction";
+    // A contraction is chunked like any other reduction, except one with a
+    // broadcast input, which no chunked dim may leave whole. Such a
+    // contraction is left as it is, for the contraction lowering, rather than
+    // rejected.
+    if (ktdf::isContraction(generic_op) && hasBroadcastInput(generic_op)) {
+      LDBG() << "ignoring contraction with a broadcast input";
       return success();
     }
 
@@ -317,7 +335,8 @@ struct ReductionDimChunkingPass
     //
     // Threshold path (numChunks empty): GCD-based outer-to-inner chunking
     // across all reduction dims; dynamic dims are skipped; the SIMD
-    // reduction dims are excluded.
+    // reduction dims are excluded, except the outermost SIMD dim of an input,
+    // which can be cut last, into chunks of whole SIMD vectors.
     //
     // Explicit path (numChunks non-empty): one value per reduction dim;
     // nested scf.for loops; dims with count 1 produce no loop; the counts
@@ -352,15 +371,36 @@ struct ReductionDimChunkingPass
       input_simd_dims.push_back({std::move(*found_simd_dims), simd_elements});
     }
 
+    // Whether cutting `dim` into `num_chunks` chunks would split a SIMD vector
+    // of any input.
+    auto splits_simd_vector = [&](unsigned dim, int64_t num_chunks) {
+      return llvm::any_of(input_simd_dims, [&](const InputSimdDims& simd) {
+        return splitsSimdVector(generic_op, simd.dims, dim, num_chunks,
+                                simd.elements);
+      });
+    };
+
     if (numChunks.empty()) {
       // Auto-infer via analysis — GCD-based outer-to-inner chunking.
 
       // Collect all reduction dims, excluding the SIMD ones of every input.
       // They index the trailing input axes, which under a non-identity map
-      // are not necessarily the innermost loop dims.
+      // are not necessarily the innermost loop dims.  The exception is a dim
+      // that is the outermost SIMD dim of every input it is a SIMD dim of: it
+      // can be cut into chunks of whole SIMD vectors.  It is offered the
+      // chunk count after the other dims, so that it is cut only where they
+      // cannot take all of it.
+      SmallVector<unsigned> outer_simd_dims;
       llvm::erase_if(reduction_chunk.reduction_dims, [&](unsigned dim) {
-        return llvm::is_contained(simd_dims, dim);
+        if (!llvm::is_contained(simd_dims, dim)) return false;
+        if (llvm::all_of(input_simd_dims, [&](const InputSimdDims& simd) {
+              return !llvm::is_contained(simd.dims, dim) ||
+                     simd.dims.back() == dim;
+            }))
+          outer_simd_dims.push_back(dim);
+        return true;
       });
+      llvm::append_range(reduction_chunk.reduction_dims, outer_simd_dims);
       if (reduction_chunk.reduction_dims.empty()) {
         LDBG(1) << PASS_NAME
             ": could not find a chunkable reduction dimension — skipping";
@@ -382,7 +422,7 @@ struct ReductionDimChunkingPass
         reduction_chunk.red_dim_sizes.push_back(loop_ranges[dim]);
       auto chunk_dims =
           computeChunkDims(generic_op, reduction_chunk.reduction_dims,
-                           simd_dims, result->num_chunks);
+                           result->num_chunks, splits_simd_vector);
       if (!chunk_dims) {
         inner_pipeline.emitError(
             PASS_NAME
@@ -393,6 +433,21 @@ struct ReductionDimChunkingPass
 
       reduction_chunk.num_chunks = result->num_chunks;
       reduction_chunk.chunk_sizes = std::move(*chunk_dims);
+
+      // An outermost SIMD dim takes part only where it is cut: one left
+      // whole is not a chunked dim.
+      for (size_t j = reduction_chunk.reduction_dims.size(); j-- > 0;) {
+        if (!llvm::is_contained(outer_simd_dims,
+                                reduction_chunk.reduction_dims[j]) ||
+            reduction_chunk.chunk_sizes[j] != reduction_chunk.red_dim_sizes[j])
+          continue;
+        reduction_chunk.reduction_dims.erase(
+            reduction_chunk.reduction_dims.begin() + j);
+        reduction_chunk.red_dim_sizes.erase(
+            reduction_chunk.red_dim_sizes.begin() + j);
+        reduction_chunk.chunk_sizes.erase(reduction_chunk.chunk_sizes.begin() +
+                                          j);
+      }
     } else {
       // User-supplied --num-chunks path: collect reduction dims and validate.
       if (reduction_chunk.reduction_dims.empty()) {
@@ -421,11 +476,7 @@ struct ReductionDimChunkingPass
           return success();
         }
         unsigned nchunk = numChunks[j];
-        if (nchunk > 1 &&
-            llvm::any_of(input_simd_dims, [&](const InputSimdDims& simd) {
-              return splitsSimdVector(generic_op, simd.dims, dim, nchunk,
-                                      simd.elements);
-            }))
+        if (nchunk > 1 && splits_simd_vector(dim, nchunk))
           return inner_pipeline.emitError(PASS_NAME)
                  << ": num-chunks gives " << nchunk
                  << " chunks to reduction dim " << dim

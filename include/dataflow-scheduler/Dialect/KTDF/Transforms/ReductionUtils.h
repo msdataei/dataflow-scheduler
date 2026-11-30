@@ -141,6 +141,8 @@ struct ReductionCombiner {
 //     inputs, or an input itself;
 //   - g is absent, or is the math.absf of an absmax: C is a maxnumf or a
 //     maximumf whose other operand is a math.absf too.
+// or as math.fma(x, y, acc), the body of a contraction: that accumulates x * y
+// with an addf, and is returned as `accumulates` with running_operand 2.
 //
 // Fails on any other body. The reason is appended to `emit_error()` if given;
 // without it the failure is silent.
@@ -157,6 +159,7 @@ FailureOr<ReductionCombiner> findReductionCombiner(
 //   ^bb0(%partial_0, ..., %partial_n, %carried_0, ..., %carried_n)
 // and yields, per result, its combiner over the two alone:
 //   C(stand(partial), stand(carried)),  stand(v) = g(v) with a g, else v
+// or addf(partial, carried) for a math.fma, whose combiner is an addf.
 // Nothing of f is rebuilt, since every partial result has had it applied.
 // The abs of an absmax is kept: every partial result is non-negative, so abs
 // is the identity on it, and the merge keeps the maxnumf(absf, absf) form the

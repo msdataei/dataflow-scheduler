@@ -1,16 +1,23 @@
-// RUN: dataflow-scheduler-opt --reduction-dim-chunking="chunk-size-threshold=8192" %s | FileCheck %s
+// RUN: dataflow-scheduler-opt --reduction-dim-chunking="chunk-size-threshold=16384" %s | FileCheck %s
 // RUN: dataflow-scheduler-opt --reduction-dim-chunking="num-chunks=8" %s -verify-diagnostics
 
 // The second input is indexed by a transposed map, so the reduction dim d1 is
-// its trailing axis: a SIMD dim of it, though not of the first input. The SIMD
-// dims of every input are kept whole:
-//   - the threshold path does not chunk d1, so the reduction is left as it is;
-//   - a num-chunks that would cut the second input's SIMD vector is rejected:
-//     8 chunks of d1 hold 32 elements, less than one 64-element SIMD vector.
+// its trailing axis: a SIMD dim of it, though not of the first input. A chunk
+// never splits the second input's SIMD vector:
+//   - the threshold path cuts d1, its outermost SIMD dim, in whole SIMD
+//     vectors: 64 KiB of input in 4 chunks of 64 elements along d1, one
+//     64-element SIMD vector each;
+//   - a num-chunks that would cut the vector is rejected: 8 chunks of d1 hold
+//     32 elements.
 
-// CHECK-LABEL: func.func @simd_second_input
-// CHECK-NOT:     modulo
-// CHECK:         linalg.generic {{.*}} ins(%{{.*}}, %{{.*}} : tensor<1x256x64xf16>, tensor<1x64x256xf16>)
+// CHECK-LABEL: func.func @simd_second_input(
+// CHECK-SAME:      %[[A:[^:]*]]: memref<2x1x256x64xf16, "L1">,
+// CHECK-SAME:      %[[B:[^:]*]]: memref<2x1x64x256xf16, "L1">,
+// CHECK:         scf.for
+// CHECK-NEXT:      %[[FOUR:.*]] = arith.constant 4 : index
+// CHECK:           scf.for %[[CHUNK:[^ ]*]] = %{{.*}} to %[[FOUR]] step
+// CHECK:             ktdf.data_transfer from %[[A]]{{\[}}%{{.*}}, %{{.*}}, %[[CHUNK]] * 64, %{{.*}}] size [1, 1, 64, 64] to %{{.*}}#0 size [4096]
+// CHECK-NEXT:        ktdf.data_transfer from %[[B]]{{\[}}%{{.*}}, %{{.*}}, %{{.*}}, %[[CHUNK]] * 64] size [1, 1, 64, 64] to %{{.*}}#1 size [4096]
 
 #in  = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
 #out = affine_map<(d0, d1, d2) -> (d0, d2)>
