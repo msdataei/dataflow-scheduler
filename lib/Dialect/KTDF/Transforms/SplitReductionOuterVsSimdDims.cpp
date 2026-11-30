@@ -33,7 +33,9 @@
 #include "dataflow-scheduler/Transforms/Utils/Utils.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/DebugLog.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/AffineMap.h"
@@ -215,15 +217,54 @@ static void cloneGenericBody(linalg::GenericOp src, linalg::GenericOp dst) {
 }
 
 // ---------------------------------------------------------------------------
+// The operand of the two-operand `accumulates` on which the value `running`
+// reaches it, either directly or through one single-operand op. nullopt where
+// it reaches it on neither.
+// ---------------------------------------------------------------------------
+static std::optional<unsigned> findRunningOperand(Operation* accumulates,
+                                                  Value running) {
+  for (unsigned i = 0; i < 2; ++i) {
+    Value side = accumulates->getOperand(i);
+    if (side == running) return i;
+    Operation* through = side.getDefiningOp();
+    if (through != nullptr && through->getNumOperands() == 1 &&
+        through->getOperand(0) == running)
+      return i;
+  }
+  return std::nullopt;
+}
+
+// ---------------------------------------------------------------------------
+// Whether `accumulates`, whose running value reaches it through `through`,
+// is an absmax: a math.absf of the running value under an arith.maxnumf or
+// arith.maximumf, whose other operand `input_side` is a math.absf too.
+// ---------------------------------------------------------------------------
+static bool isAbsMax(Operation* accumulates, Operation* through,
+                     Value input_side) {
+  return isa<math::AbsFOp>(through) &&
+         isa<arith::MaxNumFOp, arith::MaximumFOp>(accumulates) &&
+         input_side.getDefiningOp<math::AbsFOp>() != nullptr;
+}
+
+// ---------------------------------------------------------------------------
 // Give `g2` the body that accumulates what `src` partially reduced.
 //
-// Not a copy of `src`'s body. That body works out each element's contribution
-// as well as accumulating it -- the square, where the reduction is of squares
-// -- and G1 has done that part already. What is left per result is the op that
-// accumulated it, over the partial result and the running one.
+// Not a copy of `src`'s body. Per result, that body has the form
+//   C(f(inputs), g(acc))
+// f works out each element's contribution -- the square of a sum of squares,
+// the exp of a sum of exps -- and G1 has applied it already. What is left is C
+// over the partial result and the running one, and nothing of f is rebuilt.
+//
+// g is the op, if any, the running value passes through on its way to C. Only
+// an absmax may have one: a math.absf under an arith.maxnumf or
+// arith.maximumf whose other operand is a math.absf too. Every partial result
+// is then non-negative, so the abs is the identity on it. It is still rebuilt
+// over both sides, which keeps the maxnumf(absf, absf) form the absmax
+// lowering recognizes.
 //
 // Fails where a result is not accumulated by one op over the value running
-// through it, which is the only shape there is anything to say about.
+// through it, or where the running value passes through any other op on its
+// way, since there is no merge that is correct for it.
 // ---------------------------------------------------------------------------
 static LogicalResult buildCombinerBody(linalg::GenericOp src,
                                        linalg::GenericOp g2) {
@@ -255,41 +296,44 @@ static LogicalResult buildCombinerBody(linalg::GenericOp src,
              << r << " is not accumulated by an op over two values";
     }
 
-    // The running value can reach the accumulation through one op rather than
-    // being an operand of it -- the abs of an absmax is over each side. So what
-    // stands in for a side is that op rebuilt over the argument where there is
-    // one, and the argument itself where there is not.
-    auto reaches = [&](Value side) {
-      if (side == running) return true;
-      Operation* through = side.getDefiningOp();
-      return through && through->getNumOperands() == 1 &&
-             through->getOperand(0) == running;
-    };
-    auto standIn = [&](Value side, Value argument) -> Value {
-      Operation* through = side.getDefiningOp();
-      if (!through || through->getNumOperands() != 1) return argument;
+    std::optional<unsigned> running_operand =
+        findRunningOperand(accumulates, running);
+    if (!running_operand) {
+      return src.emitError("result ")
+             << r << " is not accumulated over the value running through it";
+    }
+    Value running_side = accumulates->getOperand(*running_operand);
+    Value input_side = accumulates->getOperand(1 - *running_operand);
+    Operation* through =
+        running_side == running ? nullptr : running_side.getDefiningOp();
+
+    if (through != nullptr && !isAbsMax(accumulates, through, input_side)) {
+      return src.emitError("result ")
+             << r << " passes the running value through " << through->getName()
+             << " before accumulating it, which only the math.absf of an "
+                "absmax may do";
+    }
+
+    // What stands in for a side is g rebuilt over the argument where there is
+    // a g, and the argument itself where there is not. The input side's own
+    // op, f, is never rebuilt: G1 has applied it.
+    auto standIn = [&](Value argument) -> Value {
+      if (through == nullptr) return argument;
       Operation* rebuilt = through->clone();
       rebuilt->setOperand(0, argument);
       builder.insert(rebuilt);
       return rebuilt->getResult(0);
     };
 
-    Value first = accumulates->getOperand(0);
-    Value second = accumulates->getOperand(1);
-    const bool running_first = reaches(first);
-    if (!running_first && !reaches(second)) {
-      return src.emitError("result ")
-             << r << " is not accumulated over the value running through it";
-    }
-
     Value partial = body->getArgument(r);
     Value carried = body->getArgument(results + r);
 
+    // Stand-ins are built in operand order, and each keeps its side.
+    SmallVector<Value, 2> operands;
+    for (unsigned i = 0; i < 2; ++i)
+      operands.push_back(standIn(i == *running_operand ? carried : partial));
     Operation* combines = accumulates->clone();
-    combines->setOperand(
-        0, running_first ? standIn(first, carried) : standIn(first, partial));
-    combines->setOperand(
-        1, running_first ? standIn(second, partial) : standIn(second, carried));
+    combines->setOperands(operands);
     builder.insert(combines);
     accumulated.push_back(combines->getResult(0));
   }
