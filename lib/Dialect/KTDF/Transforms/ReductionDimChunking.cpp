@@ -26,10 +26,11 @@
 // symbolic (dynamic) size are skipped.  The SIMD dims — the reduction dims
 // behind the trailing axes of any input that hold one SIMD vector (the default
 // compute unit's vector lanes) — are excluded before distribution begins,
-// except the outermost SIMD dim of an input: it takes the chunk count last,
-// and only in chunks of whole SIMD vectors.  The SIMD dims can span several
-// axes, e.g. [..., 32, 2] for a 64-element SIMD vector.  The threshold budgets
-// the bytes of every input of a chunk together.
+// except the outermost SIMD dim of an input when it holds more than one SIMD
+// vector: it takes the chunk count last, and only in chunks of whole SIMD
+// vectors.  The SIMD dims can span several axes, e.g. [..., 32, 2] for a
+// 64-element SIMD vector.  The threshold budgets the bytes of every input of a
+// chunk together.
 //
 // When --num-chunks is given explicitly, multi-dim chunking is applied using
 // one value per reduction dimension (in iterator-type order); one nested
@@ -386,17 +387,31 @@ struct ReductionDimChunkingPass
       // Collect all reduction dims, excluding the SIMD ones of every input.
       // They index the trailing input axes, which under a non-identity map
       // are not necessarily the innermost loop dims.  The exception is a dim
-      // that is the outermost SIMD dim of every input it is a SIMD dim of: it
-      // can be cut into chunks of whole SIMD vectors.  It is offered the
-      // chunk count after the other dims, so that it is cut only where they
-      // cannot take all of it.
+      // that is the outermost SIMD dim of every input it is a SIMD dim of,
+      // and that holds more than one SIMD vector: it can be cut into chunks
+      // of whole SIMD vectors.  It is offered the chunk count after the other
+      // dims, so that it is cut only where they cannot take all of it.  A SIMD
+      // dim that holds a single vector (e.g. the 64 of [..., 4, 64], or the 2
+      // of [..., 4, 2, 32]) cannot be cut at all, and stays excluded.
+      const auto static_ranges = generic_op.getStaticLoopRanges();
+      auto can_cut_in_whole_vectors = [&](unsigned dim) {
+        const int64_t size = static_ranges[dim];
+        if (ShapedType::isDynamic(size)) return false;
+        for (int64_t chunks = 2; chunks <= size; ++chunks) {
+          if (size % chunks == 0 && !splits_simd_vector(dim, chunks))
+            return true;
+        }
+        return false;
+      };
       SmallVector<unsigned> outer_simd_dims;
       llvm::erase_if(reduction_chunk.reduction_dims, [&](unsigned dim) {
         if (!llvm::is_contained(simd_dims, dim)) return false;
-        if (llvm::all_of(input_simd_dims, [&](const InputSimdDims& simd) {
-              return !llvm::is_contained(simd.dims, dim) ||
-                     simd.dims.back() == dim;
-            }))
+        if (llvm::all_of(input_simd_dims,
+                         [&](const InputSimdDims& simd) {
+                           return !llvm::is_contained(simd.dims, dim) ||
+                                  simd.dims.back() == dim;
+                         }) &&
+            can_cut_in_whole_vectors(dim))
           outer_simd_dims.push_back(dim);
         return true;
       });
