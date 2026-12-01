@@ -333,8 +333,8 @@ def ReductionDimChunkingPass : Pass<"reduction-dim-chunking", "mlir::ModuleOp"> 
     dims behind the trailing dimensions of any input that hold one SIMD vector
     (as many of its elements as the default compute unit has vector lanes) —
     are excluded before distribution begins, except the outermost SIMD
-    dimension of an input: it takes the chunk count last, and only in chunks
-    of whole SIMD vectors.  The SIMD dimensions can be more than one
+    dimension of an input when it holds more than one SIMD vector: it takes
+    the chunk count last, and only in chunks of whole SIMD vectors.  The SIMD dimensions can be more than one
     dimension (e.g. [..., 32, 2] for a 64-element SIMD vector), and differ
     between inputs indexed by different maps.  A contraction is chunked like
     any other reduction, except one with a broadcast input, which is left as
