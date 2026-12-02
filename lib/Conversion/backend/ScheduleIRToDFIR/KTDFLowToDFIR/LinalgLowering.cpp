@@ -38,6 +38,8 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -159,12 +161,41 @@ struct LowerLinalgGenericPattern
     // constant tensor (e.g. a dense<0.0>) is converted to an equivalent
     // arith.constant with vector type first so that vectorchain.binary always
     // receives vector-typed operands.
+    //
+    // An input taken from a buffer with bufferization.to_tensor is read with
+    // agen.vector_load, as the buffer-semantics path reads its buffers: a
+    // generic's operands are all tensors or all buffers, so a register a
+    // tensor op reads arrives that way. Taken from a memref.subview, it reads
+    // the subview's window of the buffer: the load starts at the subview's
+    // offsets, so the buffer keeps its own base.
     unsigned num_inputs = generic_op.getNumDpsInputs();
+    llvm::SmallVector<mlir::bufferization::ToTensorOp> read_buffers;
     for (auto [block_arg, input] :
          llvm::zip(body.getArguments().take_front(num_inputs),
                    generic_op.getDpsInputs())) {
-      mlir::Value converted =
-          convertConstTensorInputToVector(input, generic_op, rewriter);
+      mlir::Value converted;
+      if (auto to_tensor =
+              input.getDefiningOp<mlir::bufferization::ToTensorOp>()) {
+        auto buffer_type =
+            mlir::dyn_cast<mlir::MemRefType>(to_tensor.getBuffer().getType());
+        mlir::VectorType vec_type =
+            buffer_type ? getFlattenedVectorType(buffer_type) : nullptr;
+        if (!vec_type) return mlir::failure();
+        rewriter.setInsertionPoint(generic_op);
+        if (auto window = to_tensor.getBuffer()
+                              .getDefiningOp<mlir::memref::SubViewOp>()) {
+          converted =
+              loadWindow(rewriter, generic_op.getLoc(), vec_type, window);
+          if (!converted) return mlir::failure();
+        } else {
+          converted = scheduler::emitVectorLoad(
+              rewriter, generic_op.getLoc(), vec_type, to_tensor.getBuffer());
+        }
+        read_buffers.push_back(to_tensor);
+      } else {
+        converted =
+            convertConstTensorInputToVector(input, generic_op, rewriter);
+      }
       rewriter.replaceAllUsesWith(block_arg, converted);
     }
 
@@ -278,6 +309,13 @@ struct LowerLinalgGenericPattern
 
     // Replace the generic op with the yield operand
     rewriter.replaceOp(generic_op, yield_op.getOperand(0));
+    for (auto to_tensor : read_buffers) {
+      if (!to_tensor->use_empty()) continue;
+      auto window =
+          to_tensor.getBuffer().getDefiningOp<mlir::memref::SubViewOp>();
+      rewriter.eraseOp(to_tensor);
+      if (window && window->use_empty()) rewriter.eraseOp(window);
+    }
     return mlir::success();
   }
 
@@ -500,6 +538,33 @@ struct LowerLinalgGenericPattern
         access->order);
     rewriter.eraseOp(op);
     return mlir::success();
+  }
+
+  /// Gets the vector load of the window \p window takes of its source: from
+  /// its offsets, over its sizes. Null unless the window is static in size and
+  /// contiguous along each dim.
+  mlir::Value loadWindow(mlir::PatternRewriter& rewriter, mlir::Location loc,
+                         mlir::VectorType vec_type,
+                         mlir::memref::SubViewOp window) const {
+    if (!llvm::all_of(window.getStaticStrides(),
+                      [](int64_t stride) { return stride == 1; }) ||
+        mlir::ShapedType::isDynamicShape(window.getStaticSizes()))
+      return nullptr;
+
+    llvm::SmallVector<mlir::Value> offsets;
+    for (mlir::OpFoldResult offset : window.getMixedOffsets()) {
+      offsets.push_back(
+          mlir::getValueOrCreateConstantIndexOp(rewriter, loc, offset));
+    }
+    auto* const ctx = rewriter.getContext();
+    const auto rank = static_cast<unsigned>(window.getStaticSizes().size());
+    auto order = mlir::AffineMap::getMultiDimIdentityMap(rank, ctx);
+    return mlir::agen::VectorLoadOp::create(
+               rewriter, loc, vec_type, window.getSource(),
+               /*dbgName=*/nullptr, order, offsets,
+               buildIntegerSetFromSizes(ctx, window.getStaticSizes()), order,
+               /*multicast_info=*/nullptr)
+        .getResult();
   }
 
   /// Lowers a load out of a register to the vector load that reads it.
