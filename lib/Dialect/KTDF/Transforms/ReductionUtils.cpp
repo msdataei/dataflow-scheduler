@@ -26,7 +26,6 @@
 
 #include "dataflow-scheduler/Dialect/KTDF/Utils/Utils.h"
 #include "dataflow-scheduler/Dialect/KTDFArch/Analysis/Mapping.h"
-#include "dataflow-scheduler/Transforms/Utils/Utils.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -101,16 +100,6 @@ FailureOr<SmallVector<unsigned>> findReductionSimdDims(
     function_ref<InFlightDiagnostic()> emit_error) {
   return findReductionSimdDims(*generic_op.getDpsInputOperand(0), simd_elements,
                                emit_error);
-}
-
-FailureOr<SmallVector<unsigned>> findReductionSimdDims(
-    linalg::GenericOp generic_op, ktdf_arch::ExecutionUnitOp compute,
-    function_ref<InFlightDiagnostic()> emit_error) {
-  auto input_type = cast<ShapedType>(generic_op.getInputs().front().getType());
-  return findReductionSimdDims(
-      generic_op,
-      scheduler::getVectorLanes(input_type.getElementType(), compute),
-      emit_error);
 }
 
 // ---------------------------------------------------------------------------

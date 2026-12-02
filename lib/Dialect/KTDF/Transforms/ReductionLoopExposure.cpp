@@ -72,6 +72,7 @@
 #include "dataflow-scheduler/Dialect/KTDF/Transforms/ReductionUtils.h"
 #include "dataflow-scheduler/Dialect/KTDF/Utils/Utils.h"
 #include "dataflow-scheduler/Dialect/KTDFArch/Analysis/DeviceManager.h"
+#include "dataflow-scheduler/Transforms/Utils/Utils.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/DebugLog.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -157,8 +158,14 @@ static FailureOr<bool> collectReductionInfo(linalg::GenericOp generic_op,
     return false;
   }
 
+  // A SIMD vector holds as many elements of the first input as `compute` has
+  // vector lanes.
+  const int64_t simd_elements = scheduler::getVectorLanes(
+      cast<ShapedType>(generic_op.getInputs().front().getType())
+          .getElementType(),
+      compute);
   FailureOr<SmallVector<unsigned>> simd_dims = ktdf::findReductionSimdDims(
-      generic_op, compute,
+      generic_op, simd_elements,
       [&] { return generic_op.emitError(PASS_NAME) << ": "; });
   if (failed(simd_dims)) return failure();
 

@@ -450,7 +450,13 @@ struct ReductionDimChunkingPass
       reduction_chunk.chunk_sizes = std::move(*chunk_dims);
 
       // An outermost SIMD dim takes part only where it is cut: one left
-      // whole is not a chunked dim.
+      // whole is not a chunked dim, so drop it from the three parallel lists.
+      //
+      // The loop walks the indices backwards, n-1 down to 0, so that erasing
+      // entry j does not shift the entries still to visit, which are all
+      // before it.  `j-- > 0` tests j and then decrements it, so the body sees
+      // n-1, ..., 0, and an empty list runs no iteration; the index is
+      // unsigned, so `j >= 0` would never end.
       for (size_t j = reduction_chunk.reduction_dims.size(); j-- > 0;) {
         if (!llvm::is_contained(outer_simd_dims,
                                 reduction_chunk.reduction_dims[j]) ||

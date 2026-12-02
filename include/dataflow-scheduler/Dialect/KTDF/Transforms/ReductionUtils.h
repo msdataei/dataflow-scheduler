@@ -91,14 +91,6 @@ FailureOr<SmallVector<unsigned>> findReductionSimdDims(
     function_ref<InFlightDiagnostic()> emit_error = {});
 
 // ---------------------------------------------------------------------------
-// As above, for the first input, with the SIMD vector sized by `compute`: as
-// many elements of the first input as `compute` has vector lanes.
-// ---------------------------------------------------------------------------
-FailureOr<SmallVector<unsigned>> findReductionSimdDims(
-    linalg::GenericOp generic_op, ktdf_arch::ExecutionUnitOp compute,
-    function_ref<InFlightDiagnostic()> emit_error = {});
-
-// ---------------------------------------------------------------------------
 // Return the default compute unit of `device`, whose vector lanes size a
 // SIMD vector. Returns null if there is no device (the analysis has reported
 // it) or if the device has no unambiguous default compute unit (an error is
