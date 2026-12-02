@@ -10,6 +10,7 @@ add_dataflow_scheduler_library(DataflowSchedulerTransforms
     IndirectAddrBufLegalization.cpp
     IndirectAccessLoopMaterialization.cpp
     AffineMinCanonicalization.cpp
+    NonContiguousTransfersLegalization.cpp
     ApplyDevicePatterns.cpp
     DoubleBuffering.cpp
     EnsureDeviceDeclaration.cpp
