@@ -128,10 +128,16 @@ def SplitReductionOuterVsSimdDimsPass : Pass<"split-reduction-outer-vs-simd-dims
     They can be more than one dimension (e.g. [..., 32, 2] for a 64-element
     SIMD vector).
 
+    G1 runs a copy of the reduction body.  G2 merges G1's partial results by
+    the body's combiner alone, since G1 has applied the rest of it: for
+    acc + x * x, G2 is a plain sum.  A body with no such combiner (an
+    associative and commutative op over the accumulator and an expression of
+    the inputs) is an error.
+
     A reduction whose SIMD dimensions are not reduced, or that reduces only the
-    SIMD dimensions, is left as it is.  SIMD dimensions that do not hold exactly
-    one vector, mix reduction and parallel, or are not contiguous in memory are
-    an error.
+    SIMD dimensions, is left as it is, as is a contraction.  SIMD dimensions
+    that do not hold exactly one vector, mix reduction and parallel, or are not
+    contiguous in memory are an error.
   }];
   let constructor = "::mlir::ktdf::createSplitReductionOuterVsSimdDimsPass()";
   let dependentDialects = [

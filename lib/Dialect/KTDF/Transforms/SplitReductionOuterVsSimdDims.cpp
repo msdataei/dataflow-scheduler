@@ -1,5 +1,4 @@
-//===-- SplitReductionOuterVsSimdDims.cpp -------------------------*- c++
-//-*-===//
+//===-- SplitReductionOuterVsSimdDims.cpp -----------------------*- c++ -*-===//
 //
 // Part of the Dataflow Scheduler project.
 //
@@ -16,6 +15,25 @@
 // limitations under the License.
 //
 //===----------------------------------------------------------------------===//
+//
+// SplitReductionOuterVsSimdDims: split a reduction linalg.generic whose SIMD
+// dims are reductions, with other reduction dims outside them, into two:
+//
+//   G1 reduces the outer reduction dims, keeping the SIMD dims as parallel,
+//      into an intermediate that holds one SIMD vector per output element;
+//   G2 reduces the SIMD dims of that intermediate into the original output.
+//
+// The SIMD dims are the reduction dims behind the first input's trailing axes
+// that hold exactly one SIMD vector of the compute unit the generic is mapped
+// to, or of the default compute unit when it is not mapped (see
+// ktdf::findReductionSimdDims). G1 runs a copy of the body. G2 merges the
+// partial results by the body's combiner alone (ktdf::buildReductionMergeBody),
+// so every result must have one (ktdf::findReductionCombiner). Contractions are
+// left as they are.
+//
+// When the generic sits in a chunk pipeline built by reduction-dim-chunking,
+// G2 is placed after the chunk merge, so that the SIMD dims are reduced once,
+// on the merged partial result.
 //
 //===----------------------------------------------------------------------===//
 

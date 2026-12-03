@@ -16,7 +16,9 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Definitions for StageFactory methods declared in ReductionUtils.h.
+// Definitions for the reduction utilities declared in ReductionUtils.h: the
+// SIMD-dims and compute-unit queries, the combiner analysis and merge-body
+// builder, and the StageFactory methods.
 //
 //===----------------------------------------------------------------------===//
 
@@ -153,6 +155,27 @@ static std::optional<unsigned> findRunningOperand(Operation* accumulates,
 // ---------------------------------------------------------------------------
 // Whether `value`, used in the body of `generic`, depends on one of the
 // body's accumulators: the block arguments of its inits.
+//
+// Partial results are merged by the combiner C alone, which drops f from
+// C(f(inputs), g(acc)). That is the reduction only when f is a function of the
+// inputs, so that the chunk generic has applied it to every element already.
+// When f reads an accumulator, as in x * acc + acc, the reduction is not a
+// fold of C over values of f, and a merge by C alone gives a wrong result.
+//
+// The walk follows the use-def chain of `value` back through the body, with a
+// worklist and a `seen` set so a shared subexpression is visited once:
+//   - a block argument of the body is an input element (number < the number
+//     of inputs), which is fine, or an accumulator, which is the answer;
+//   - a value defined above the body, e.g. a captured constant, depends on no
+//     accumulator;
+//   - an op in the body contributes its operands, and the operands of every
+//     op nested in its regions.
+// Every accumulator counts, not only the one of the result being checked: in a
+// reduction with two results, the f of one must not read the other's.
+//
+//   acc + x * x     ->  mulf(x, x) reaches only x       ->  false
+//   acc + x * %c    ->  %c is defined above the body    ->  false
+//   x * acc + acc   ->  mulf(x, acc) reaches acc        ->  true
 // ---------------------------------------------------------------------------
 static bool dependsOnAccumulator(linalg::GenericOp generic, Value value) {
   Block* body = generic.getBody();
@@ -162,14 +185,20 @@ static bool dependsOnAccumulator(linalg::GenericOp generic, Value value) {
   while (!worklist.empty()) {
     Value current = worklist.pop_back_val();
     if (!seen.insert(current).second) continue;
+    // The body's block arguments are the input elements, then the
+    // accumulators. A block argument of a region nested in the body, such as
+    // the IV of an scf.for, is neither, and is passed over.
     if (auto argument = dyn_cast<BlockArgument>(current)) {
       if (argument.getOwner() == body && argument.getArgNumber() >= num_inputs)
         return true;
       continue;
     }
-    // A value from above the body depends on no accumulator. An op in the
-    // body may use one in a region of its own, so every op nested in it is
-    // looked through as well.
+    // Not a block argument, so `current` is the result of an op. A value from
+    // above the body depends on no accumulator. An op in the body may use one
+    // in a region of its own (an scf.if, say) without having it as an operand,
+    // so every op nested in it is looked through as well. Values defined
+    // inside those regions are queued too, and passed over by the check below
+    // once popped, their defining ops having been walked already.
     Operation* def = current.getDefiningOp();
     if (def->getBlock() != body) continue;
     def->walk([&](Operation* nested) {

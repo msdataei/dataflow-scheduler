@@ -27,16 +27,19 @@
 //   (total_input_bytes / N) ≤ chunk_size_threshold
 // where total_input_bytes is the sum over all inputs.
 //
-// If no such N exists (e.g. the tensor has dynamic dimensions, or the
+// If no such N exists (e.g. an input has dynamic dimensions, or the
 // threshold is smaller than a single-element chunk) the result is
 // std::nullopt.
 //
+// The analysis decides only the total chunk count N; computeChunkDims then
+// distributes N over the chunkable reduction dims.
+//
 // Example usage:
-//   ReductionChunkResult result =
+//   std::optional<ReductionChunkResult> result =
 //       analyzeReductionChunks(generic_op, /*threshold_bytes=*/1 << 20);
 //   if (result) {
-//     unsigned n = result->num_chunks;
-//     ArrayRef<int64_t> sizes = result->chunk_sizes;
+//     std::optional<SmallVector<int64_t>> sizes =
+//         computeChunkDims(generic_op, chunkable_dims, result->num_chunks);
 //   }
 //
 //===----------------------------------------------------------------------===//
@@ -55,12 +58,13 @@ namespace mlir::ktdf {
 
 /// Result returned by analyzeReductionChunks().
 struct ReductionChunkResult {
-  /// Number of sequential chunks (same value applied to every reduction dim).
+  /// Total number of sequential chunks, to be distributed over the reduction
+  /// dims (see computeChunkDims).
   unsigned num_chunks;
 
-  /// Per-reduction-dimension chunk size (dim_size / num_chunks), in the same
-  /// order as the reduction iterators appear in the generic's iterator-type
-  /// list (i.e. positions where the iterator type is `reduction`).
+  /// Chunk size of each chunked reduction dim, parallel to reduction_dims.
+  /// analyzeReductionChunks leaves it empty; the caller fills it, e.g. from
+  /// computeChunkDims.
   llvm::SmallVector<int64_t> chunk_sizes;
 
   /// Indices (into the generic's iterator-type list) of the reduction dims.
@@ -78,7 +82,8 @@ struct ReductionChunkResult {
 ///   - the generic has no reduction iterators
 ///   - an input is not a ranked tensor, or has a dynamic dimension
 ///   - an input's element type has no fixed bit-width (e.g. index type)
-///   - no valid N ≤ product-of-reduction-dim-sizes satisfies both constraints
+///   - no N ≤ product-of-reduction-dim-sizes brings the bytes per chunk
+///     within the threshold
 ///
 /// \param generic_op        The linalg.generic to analyse.
 /// \param chunk_size_threshold  Per-chunk budget in bytes (default 1 MiB).
@@ -88,8 +93,9 @@ std::optional<ReductionChunkResult> analyzeReductionChunks(
 /// Distribute `chunk_size` across the reduction loop dims `reduction_dims` of
 /// `generic_op` using a GCD-based outer-to-inner strategy.
 ///
-/// Starting from the outermost dimension (index 0 in `reduction_dims`) and
-/// working inward, each step computes:
+/// Starting from `reduction_dims[0]` and working through the list in the
+/// caller's order (reduction-dim-chunking gives the non-SIMD dims outermost
+/// first, then any SIMD dim it lets be cut), each step computes:
 ///
 ///   g                = gcd(dim_size, remaining_chunk_size)
 ///   new_dim_size     = dim_size / g

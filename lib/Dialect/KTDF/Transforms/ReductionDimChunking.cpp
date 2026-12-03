@@ -41,7 +41,9 @@
 // A reduction may have several inputs.  Each is chunked along the dims its
 // chunked loop dims index, through its own indexing map, and gets an in-slot
 // of its own.  Every chunked loop dim must index every input; an input that
-// would stay whole (a broadcast operand) is rejected.
+// would stay whole (a broadcast operand) is rejected.  A contraction, such as
+// a MatMul, is chunked like any other reduction, except one with a broadcast
+// input, which is left as it is.
 //
 // The pass operates on the shape produced by StageCoarsening.  It expects a
 // top-level ktdf.pipeline with three sibling stages:
@@ -63,9 +65,10 @@
 // stored, so chunk iterations must not overlap.
 // The reduction body must accumulate with an associative and commutative
 // combiner over the accumulator and an expression of the inputs, such as
-// acc + x * x or the max of abs values of an absmax.  Chunks are merged by that
-// combiner alone (ktdf::buildReductionMergeBody), since each chunk's result
-// has had the rest of the body applied already; any other body is rejected.
+// acc + x * x or the max of abs values of an absmax, or be a math.fma(x, y,
+// acc), which accumulates with an addf.  Chunks are merged by that combiner
+// alone (ktdf::buildReductionMergeBody), since each chunk's result has had the
+// rest of the body applied already; any other body is rejected.
 // First-vs-rest accumulation behaviour is selected at runtime via
 // %condition = AND(iv_j == 0 for all active chunk loop IVs):
 //
@@ -75,8 +78,9 @@
 //                  (local memory output buffer → fifo_partial) so the
 //                  Compute stage can read it back.
 //   Compute stage: unconditionally reads every fifo_in and runs a first
-//                  linalg.generic into tensor.empty.  Then branches on
-//                  condition:
+//                  linalg.generic into tensor.empty (on the first chunk, into
+//                  a copy of the init when that is a splat constant).  Then
+//                  branches on condition:
 //                    then (first iter): yield first generic result.
 //                    else (later iters): read fifo_partial, merge it into
 //                      the first result with a second linalg.generic
@@ -150,13 +154,14 @@ static linalg::GenericOp findReductionGenericOp(ktdf::StageOp stage) {
 
 // ---------------------------------------------------------------------------
 // Helper: whether cutting SIMD reduction dim `dim` of `generic_op` into
-// `num_chunks` chunks would split a SIMD vector, so that a chunk would not hold
-// whole SIMD vectors.  `simd_dims` is findReductionSimdDims of
-// `generic_op`, innermost first.  Only the outermost of them can be chunked,
-// and only into chunks that, with the dims inside it, hold a whole number of
-// SIMD vectors: e.g. a 256-wide SIMD dim cut into 4 chunks of 64 elements,
-// one SIMD vector each, but not [32, 2] SIMD dims cut along the 32.  A dim that
-// is not a SIMD dim splits none.
+// `num_chunks` chunks would split a SIMD vector of one input, so that a chunk
+// would not hold whole SIMD vectors.  `simd_dims` is findReductionSimdDims of
+// that input, innermost first, and `simd_elements` the size of its SIMD
+// vector; callers ask once per input.  Only the outermost of the SIMD dims can
+// be chunked, and only into chunks that, with the dims inside it, hold a whole
+// number of SIMD vectors: e.g. a 256-wide SIMD dim cut into 4 chunks of 64
+// elements, one SIMD vector each, but not [32, 2] SIMD dims cut along the 32.
+// A dim that is not a SIMD dim of that input splits none.
 // ---------------------------------------------------------------------------
 static bool splitsSimdVector(linalg::GenericOp generic_op,
                              ArrayRef<unsigned> simd_dims, unsigned dim,
@@ -336,12 +341,13 @@ struct ReductionDimChunkingPass
     //
     // Threshold path (numChunks empty): GCD-based outer-to-inner chunking
     // across all reduction dims; dynamic dims are skipped; the SIMD
-    // reduction dims are excluded, except the outermost SIMD dim of an input,
-    // which can be cut last, into chunks of whole SIMD vectors.
+    // reduction dims are excluded, except the outermost SIMD dim of an input
+    // when it holds more than one SIMD vector, which can be cut last, into
+    // chunks of whole SIMD vectors.
     //
     // Explicit path (numChunks non-empty): one value per reduction dim;
     // nested scf.for loops; dims with count 1 produce no loop; the counts
-    // must not split a SIMD vector.
+    // must not split a SIMD vector of any input.
     // ------------------------------------------------------------------
     ReductionChunkResult reduction_chunk;
 

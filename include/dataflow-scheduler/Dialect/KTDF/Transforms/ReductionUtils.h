@@ -16,21 +16,36 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Utilities for reduction-related transforms that work with a Load / Compute /
-// Store three-stage pipeline pattern:
+// Utilities for reduction-related transforms.
 //
+// Analysis of a reduction linalg.generic:
+//   findReductionSimdDims   — the reduction dims behind an input's trailing
+//                             axes that hold one SIMD vector.
+//   getDefaultComputeUnit,  — the compute unit whose vector lanes size a SIMD
+//   findDefaultComputeUnit    vector.
+//   findReductionCombiner   — how a result accumulates: the combiner C of
+//                             C(f(inputs), g(acc)) (ReductionCombiner).
+//   buildReductionMergeBody — the body that merges partial results by C
+//                             alone.
+//
+// The Load / Compute / Store three-stage chunk pipeline:
 //   FifoPrivateResult    — named-accessor wrapper for a ktdf.private result
 //                          list produced by StageFactory::buildFifoPrivate.
 //   ChunkPipelineConfig  — describes the FIFO slot layout and token count for
 //                          one chunk-pipeline iteration.
+//   ChunkLoadInput       — one input as the Load stage transfers it: its
+//                          buffer and the dims it is chunked along.
 //   StageFactory         — builds Load / Compute / Store stages inside a
 //                          ktdf.pipeline body driven by a ChunkPipelineConfig.
 //                          Also exposes static pipeline-shape query methods:
-//                            findLoadStage    — upstream sibling via token
-//                            chain. findStoreStage   — downstream sibling via
-//                            token chain. findLoadTransfer — trace the
-//                            memref→fifo_in path. findStoreTransfer— trace the
-//                            fifo_out→memref path.
+//                            findLoadStage     — upstream sibling via the
+//                                                token chain.
+//                            findStoreStage    — downstream sibling via the
+//                                                token chain.
+//                            findLoadTransfer  — trace an input's
+//                                                memref→fifo_in path.
+//                            findStoreTransfer — trace the fifo_out→memref
+//                                                path.
 //
 // These helpers assume the Load / Compute / Store pipeline shape produced by
 // StageCoarsening and are intentionally kept in the transform layer rather
@@ -58,12 +73,12 @@
 namespace mlir::ktdf {
 
 // ---------------------------------------------------------------------------
-// Return the SIMD dims of the reduction: the loop dimensions behind the
-// trailing input axes that together hold one SIMD vector of `simd_elements`
-// elements, if they are reductions. The SIMD dims need not be the last axis
-// alone; they can span several, e.g. [..., 64, 2] for a 128-element SIMD
-// vector.
-// The input may be a ranked tensor or a memref.
+// Return the SIMD dims of the reduction for its first input: the loop
+// dimensions behind the trailing axes of that input that together hold one
+// SIMD vector of `simd_elements` elements, if they are reductions. For any
+// other input, use the OpOperand overload below. The SIMD dims need not be the
+// last axis alone; they can span several, e.g. [..., 64, 2] for a 128-element
+// SIMD vector. The input may be a ranked tensor or a memref.
 //
 // The axes are taken from the last one back until their sizes reach
 // `simd_elements` (or the axes run out). Unit axes are passed over, and a
@@ -381,8 +396,7 @@ class StageFactory {
   //   token n_tokens-1 : Compute → Store (depends_in).
   //
   // Parameters:
-  //   partial_memref — local memory destination buffer (same as the one the
-  //   Load
+  //   partial_memref — local memory destination buffer (the same one the Load
   //                    stage reads the running partial result from).
   //   cfg            — slot layout and token count for this pipeline.
   // -------------------------------------------------------------------------
