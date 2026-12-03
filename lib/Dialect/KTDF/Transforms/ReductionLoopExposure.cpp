@@ -130,10 +130,12 @@ struct ReductionInfo {
 
 // ---------------------------------------------------------------------------
 // Fill `info` with the reduction dimensions and sizes derived from
-// `generic_op`, excluding the SIMD reduction dimensions so that they are
-// left for later handling by the ktdf.opaque wrapping pass.  The SIMD dims are
-// the trailing input axes that together hold one SIMD vector, i.e. as many
-// input elements as `compute` has vector lanes; they can be several axes.
+// `generic_op`, excluding the SIMD reduction dimensions: they are reduced in
+// place, by SplitReductionOuterVsSimdDims's second generic and then
+// MapReductionPartials and the device's SIMD reduction patterns.  The SIMD
+// dims are the trailing input axes that together hold one SIMD vector, i.e.
+// as many input elements as `compute` has vector lanes; they can be several
+// axes.
 //
 // Sizes are loop ranges, and each reduction dim is recorded with the dim of
 // the first input it indexes: loop dims and input dims only coincide under an
