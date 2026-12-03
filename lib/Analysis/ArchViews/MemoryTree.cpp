@@ -21,6 +21,7 @@
 #include <queue>
 
 #include "dataflow-scheduler/Dialect/KTDFArch/Analysis/DeviceManager.h"
+#include "dataflow-scheduler/Dialect/KTDFArch/Analysis/NodeLinks.h"
 #include "dataflow-scheduler/Dialect/KTDFArch/KTDFArch.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/Debug.h"
@@ -64,6 +65,7 @@ void MemoryTree::initialize() {
 
         NodeId node_id = addNode(kind, capacity, reserved);
         value_to_node[mem_op.getResult()] = node_id;
+        exemplars_.try_emplace(node_id, mem_op);
 
         // Track parent relationship
         if (parent_mem) {
@@ -523,6 +525,34 @@ bool MemoryTree::isGlobalMemory(ResourceType memory_resource) const {
   }
 
   return false;
+}
+
+bool MemoryTree::isWrittenAndReadApart(ResourceType memory_resource) const {
+  std::optional<NodeId> id = getNodeIdForMemory(memory_resource);
+  auto exemplar = id ? exemplars_.find(*id) : exemplars_.end();
+  if (exemplar == exemplars_.end()) return false;
+
+  llvm::SmallDenseSet<mlir::Attribute> writers;
+  llvm::SmallDenseSet<mlir::Attribute> readers;
+  const auto add = [](mlir::Value end,
+                      llvm::SmallDenseSet<mlir::Attribute>& units) {
+    auto node = mlir::ktdf_arch::getNode(end);
+    if (node && node.getKind()) units.insert(node.getKind());
+  };
+  mlir::ktdf_arch::visitLinks(
+      llvm::cast<mlir::ktdf_arch::Node>(
+          mlir::ktdf_arch::MemoryOp(exemplar->second).getOperation()),
+      [&](mlir::ktdf_arch::Link link,
+          mlir::ktdf_arch::LinkDirection direction) -> bool {
+        if (mlir::ktdf_arch::isIncoming(direction))
+          for (mlir::Value source : link.getSources()) add(source, writers);
+        if (mlir::ktdf_arch::isOutgoing(direction))
+          for (mlir::Value target : link.getTargets()) add(target, readers);
+        return true;
+      });
+  if (writers.empty() || readers.empty()) return false;
+  return llvm::none_of(
+      writers, [&](mlir::Attribute unit) { return readers.contains(unit); });
 }
 
 bool MemoryTree::isPerCoreScratchPadMemory(ResourceType memory_resource) const {

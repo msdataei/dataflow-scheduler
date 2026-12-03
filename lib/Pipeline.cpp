@@ -161,6 +161,9 @@ void scheduler::buildSchedulerOptimizationPipeline(
 
 void scheduler::buildDFIRBackendPipeline(
     mlir::OpPassManager& pm, const SchedulerExtContext& scheduler_ctx) {
+  // A buffer phase over a ktdf.parallel is taken over the iterations of each
+  // instance instead, which its lowering tracks as an scf.for.
+  pm.addPass(mlir::ktdf::createStripMinePhasedParallelPass());
   pm.addPass(mlir::ktdf::createLoopIVAffineMulStrengthReductionPass());
   pm.addPass(createKTDFToKTDFLoweringPass(scheduler_ctx));
 

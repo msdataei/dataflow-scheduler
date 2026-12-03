@@ -89,6 +89,7 @@
 // CHECK-NEXT:   order-fifo-slots-by-use
 // CHECK-NEXT:   address-assignment
 // CHECK-NEXT:   normalize-grid-to-1d
+// CHECK-NEXT:   strip-mine-phased-parallel
 // CHECK-NEXT:   loop-iv-affine-mul-strength-reduction
 // CHECK-NEXT:   ktdf-to-ktdflowering
 // CHECK-NEXT:   builtin.module(

@@ -405,6 +405,41 @@ def ReductionDimChunkingPass : Pass<"reduction-dim-chunking", "mlir::ModuleOp"> 
   ];
 }
 
+def StripMinePhasedParallelPass
+    : Pass<"strip-mine-phased-parallel", "mlir::ModuleOp"> {
+  let summary = "Split a ktdf.parallel whose index feeds a buffer phase into "
+                "instances and the iterations of each";
+  let description = [{
+    A buffer phase alternates over the iterations a unit runs, and its
+    lowering tracks the scf.for loops it is taken over. A ktdf.parallel's
+    iterations are shared out between instances, so a phase over its index
+    has no such loop until the parallel is lowered.
+
+    So a one-dimensional ktdf.parallel whose index feeds a buffer phase,
+    from 0 by 1 over a multiple of its N instances, becomes a ktdf.parallel
+    over the N instances around an scf.for over the iterations each runs:
+
+      ktdf.parallel (%i, %inst) = (0) to (N * T) step (1)
+          distribute(num_instances = N) { ... }
+
+      ktdf.parallel (%p, %inst) = (0) to (N) step (1)
+          distribute(num_instances = N) {
+        scf.for %j = 0 to T { ... }
+      }
+
+    The phase takes %j, and every transfer the index fed reads at
+    %p * T + %j through its map, so the parallel's index still reaches only
+    the loads and stores its lowering places per instance. Any other use of
+    the index fails the pass.
+  }];
+  let constructor = "::mlir::ktdf::createStripMinePhasedParallelPass()";
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::ktdf::KTDFDialect",
+    "mlir::scf::SCFDialect"
+  ];
+}
+
 def LoopIVAffineMulStrengthReductionPass
     : Pass<"loop-iv-affine-mul-strength-reduction", "mlir::ModuleOp"> {
   let summary = "Strength-reduce affine.apply IV multiplications into iter-arg "

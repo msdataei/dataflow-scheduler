@@ -32,7 +32,6 @@
 #include "dataflow-scheduler/Dialect/KTDFArch/Analysis/DeviceManager.h"
 #include "dataflow-scheduler/Transforms/Passes.h"
 #include "dataflow-scheduler/Utils/SchedulerExtContext.h"
-#include "ktir/Dialect/KTDP/KTDPAttrs.h"
 #include "ktir/Dialect/KTDP/KTDPDialect.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/STLExtras.h"
@@ -79,21 +78,6 @@ struct CandidateShape {
   mlir::MemRefType memref_ty;
 };
 
-/// Extract the memory space attribute from a memref type.
-/// Returns std::nullopt if the memory space is not a MemorySpaceAttr.
-std::optional<mlir::ktdp::MemorySpaceAttr> extractMemorySpace(
-    mlir::MemRefType memref_ty) {
-  mlir::Attribute mspace_attr = memref_ty.getMemorySpace();
-  if (!mspace_attr) {
-    return std::nullopt;
-  }
-  if (auto ktdp_attr =
-          mlir::dyn_cast<mlir::ktdp::MemorySpaceAttr>(mspace_attr)) {
-    return ktdp_attr;
-  }
-  return std::nullopt;
-}
-
 /// True iff every dynamic-size SSA operand of `alloc` is defined at a location
 /// that dominates `insertion_point_op` (using strict op-level dominance —
 /// "defined before" `insertion_point_op` in any common enclosing block).
@@ -125,10 +109,12 @@ std::optional<CandidateShape> checkBufferShape(
     return std::nullopt;
   }
 
-  // b. Memory-space eligibility: check if it's per-core scratchpad memory.
-  auto mspace_attr = extractMemorySpace(memref_ty);
-  if (!mspace_attr.has_value() || !memory_tree.isPerCoreScratchPadMemory(
-                                      llvm::cast<ResourceType>(*mspace_attr))) {
+  // b. Memory-space eligibility: an on-chip memory written and read by
+  // different units.
+  auto kind = llvm::dyn_cast_if_present<mlir::ktdf_arch::KindAttr>(
+      memref_ty.getMemorySpace());
+  if (!kind || memory_tree.isGlobalMemory(kind) ||
+      !memory_tree.isWrittenAndReadApart(kind)) {
     LDBG(1) << " slot " << slot << " skipped : memory space ineligible ";
     return std::nullopt;
   }

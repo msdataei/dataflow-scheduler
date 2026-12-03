@@ -147,6 +147,12 @@ class MemoryTree : public mlir::ktdf_arch::DeviceView {
   /// @return true if resource is at depth 1 in the tree
   bool isPerCoreScratchPadMemory(ResourceType memory_resource) const;
 
+  /// Returns true when the memory \p memory_resource , or the memory it is an
+  /// alias of, is written and read by different units: no unit both writes
+  /// and reads it, and some unit does each. One unit can then fill a buffer
+  /// in it while another drains the other.
+  bool isWrittenAndReadApart(ResourceType memory_resource) const;
+
   /// Check if a resource is below scratchpad memory
   /// (descendant of scratchpad memory)
   /// @return true if resource is a descendant of any scratchpad memory
@@ -161,6 +167,9 @@ class MemoryTree : public mlir::ktdf_arch::DeviceView {
   llvm::DenseMap<NodeId, MemoryNode> nodes_;
   llvm::DenseMap<ResourceType, NodeId> resource_to_node_;
   llvm::DenseMap<ResourceType, NodeId> alias_to_node_;  // Maps aliases to nodes
+  /// The first memory op of each node's kind on the device, whose links say
+  /// which units write and read the memory.
+  llvm::DenseMap<NodeId, mlir::ktdf_arch::MemoryOp> exemplars_;
 
   /// Helper to add a memory node to the tree
   NodeId addNode(ResourceType memory_resource,

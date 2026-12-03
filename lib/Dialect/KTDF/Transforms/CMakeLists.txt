@@ -1,5 +1,6 @@
 add_dataflow_scheduler_library(DataflowSchedulerKTDFTransforms
     LoopIVAffineMulStrengthReduction.cpp
+    StripMinePhasedParallel.cpp
     StageCoarsening/BufferExpansion.cpp
     StageCoarsening/Materializer.cpp
     StageCoarsening/ScopeCorrection.cpp

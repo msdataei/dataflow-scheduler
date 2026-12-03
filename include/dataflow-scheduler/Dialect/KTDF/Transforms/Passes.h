@@ -46,6 +46,7 @@ auto createReductionLoopExposurePass() -> std::unique_ptr<Pass>;
 
 auto createStageCoarseningPass() -> std::unique_ptr<Pass>;
 
+auto createStripMinePhasedParallelPass() -> std::unique_ptr<Pass>;
 auto createLoopIVAffineMulStrengthReductionPass() -> std::unique_ptr<Pass>;
 
 auto createSubsumeLinearizeIndexPass() -> std::unique_ptr<Pass>;
