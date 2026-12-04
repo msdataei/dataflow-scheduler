@@ -120,3 +120,31 @@ module {
     return
   }
 }
+
+// ---------------------------------------------------------------------------
+// A transfer larger than any one access: four rows of 64 f16, 512 bytes, from
+// a buffer whose rows are 128 long. No access of the L1LU covers 512 words,
+// so the transfer takes several, each the largest it makes: 64 words, 32
+// elements, is the most one time step moves. Nothing is widened.
+// ---------------------------------------------------------------------------
+// CHECK-LABEL: func.func @larger_than_any_access
+// CHECK: ktdf.data_transfer from %{{.*}}[0, 0] size [4, 64] to %{{.*}}[0, 0] size [4, 64]
+// CHECK-SAME:   {dataflow_scheduler.access_granularity = 32 : i64}
+// CHECK-SAME:   : memref<4x128xf16, "L1">, memref<4x64xf16, "L1">
+
+module {
+  func.func @larger_than_any_access(%src: memref<4x128xf16, "L1">) {
+    ktdf.pipeline {
+      %p:2 = ktdf.private -> (memref<4x64xf16, "L1">, !ktdf.token) {
+        %buf = memref.alloc() : memref<4x64xf16, "L1">
+        %t = ktdf.create_token : !ktdf.token
+        ktdf.private_yield %buf, %t : memref<4x64xf16, "L1">, !ktdf.token
+      }
+      ktdf.stage depends_in(none) depends_out(%p#1) {
+        ktdf.data_transfer from %src[0, 0] size [4, 64] to %p#0[0, 0] size [4, 64]
+            : memref<4x128xf16, "L1">, memref<4x64xf16, "L1">
+      } {applicable_units = ["L1LU"]}
+    }
+    return
+  }
+}
