@@ -580,6 +580,21 @@ struct ReductionDimChunkingPass
         })))
       return failure();
 
+    // Each chunk is reduced by a copy of the generic that runs over the chunk
+    // alone, where a linalg.index on a dim cut into chunks would count from the
+    // chunk's start rather than give the element's position in the reduction.
+    for (auto [dim, chunks] :
+         llvm::zip_equal(reduction_chunk.reduction_dims, per_dim_num_chunks)) {
+      if (chunks == 1) continue;
+      for (auto index_op : generic_op.getBody()->getOps<linalg::IndexOp>()) {
+        if (index_op.getDim() != dim) continue;
+        return index_op.emitError(PASS_NAME)
+               << ": the body reads linalg.index of reduction dim " << dim
+               << ", which is cut into chunks; a chunk would read the position "
+                  "within the chunk, not within the reduction";
+      }
+    }
+
     return rewriteComputeStage(inner_pipeline, load_stage, compute_stage,
                                store_stage, generic_op,
                                reduction_chunk.reduction_dims, *inputs_dims,
