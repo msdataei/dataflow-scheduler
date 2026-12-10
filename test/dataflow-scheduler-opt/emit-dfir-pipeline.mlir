@@ -33,6 +33,7 @@
 // CHECK-NEXT:   fuse-linalg,
 // CHECK-NEXT:   ktir-map-and-tile,
 // CHECK-NEXT:   ktir-bufferize,
+// CHECK-NEXT:   ktir-split-float-conversions,
 // CHECK-NEXT:   ktir-pipeline
 // CHECK-NEXT:   )
 // CHECK-NEXT:   )

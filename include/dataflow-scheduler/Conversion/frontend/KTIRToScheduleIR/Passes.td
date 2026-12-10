@@ -103,6 +103,39 @@ def KTIRBufferizePass : Pass<"ktir-bufferize", "mlir::func::FuncOp"> {
   ];
 }
 
+def SplitFloatConversionsPass
+    : Pass<"ktir-split-float-conversions", "mlir::func::FuncOp"> {
+  let summary = "Splits f16 <-> f32 conversions into one per f32 vector";
+  let description = [{
+    The compute unit converts within each slice of a vector: of the S_n f16
+    lanes of a slice, f32 vector h holds lanes S_w·h .. S_w·h + S_w - 1. So one
+    f16 vector of V_n lanes converts to K = S_n / S_w f32 vectors, or K of them
+    back to one, and the f32 elements are in the element arrangement the views
+    declare (see FloatConversions.h).
+
+    This pass rewrites each tile of a conversion, one f16 vector, into that
+    form. The innermost dim is expanded to [slices, parts, lanes], and each f32
+    part is loaded or stored on its own, V_w elements after the one before:
+
+      - a widening converts its loaded f16 vector into K f32 parts, a
+        `linalg.generic` each, and stores each part;
+      - a narrowing loads the K f32 parts and converts them into one f16
+        vector in one `linalg.generic`, which selects the part to convert by
+        the index of the parts dim.
+
+    A tile must be one f16 vector whose innermost offset is a multiple of V_n
+    from the origin of its view, and the views' outer strides must be multiples
+    of V_n, such that each tile is one block of the element arrangement.
+  }];
+  let dependentDialects = [
+    "mlir::affine::AffineDialect",
+    "mlir::arith::ArithDialect",
+    "mlir::ktdp_lowering::KTDPLoweringDialect",
+    "mlir::linalg::LinalgDialect",
+    "mlir::tensor::TensorDialect"
+  ];
+}
+
 def KTIRPipelinePass : Pass<"ktir-pipeline", "mlir::func::FuncOp"> {
   let summary = "Constructs pipelines in bufferized KTIR programs";
   let description = [{

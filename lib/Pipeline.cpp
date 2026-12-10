@@ -61,6 +61,7 @@ void scheduler::buildKTIRFrontendPipeline(
     nested.addPass(createFuseLinalgPass());
     nested.addPass(createKTIRMapAndTilePass());
     nested.addPass(createKTIRBufferizePass());
+    nested.addPass(createSplitFloatConversionsPass());
     nested.addPass(createKTIRPipelinePass());
   }
 }
