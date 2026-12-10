@@ -119,6 +119,303 @@ static bool matchAbsMaxOperands(mlir::arith::MaxNumFOp maxnum_op,
   }
 }
 
+/// Returns true when the body of \p generic_op converts between float types.
+[[nodiscard]] auto containsFloatConversion(mlir::linalg::GenericOp generic_op)
+    -> bool {
+  return llvm::any_of(generic_op.getRegion().front(), [](mlir::Operation& op) {
+    return mlir::isa<mlir::arith::ExtFOp, mlir::arith::TruncFOp>(op);
+  });
+}
+
+/// The dim a part of a float conversion is selected by, and the part.
+struct PartSelector {
+  unsigned dim;
+  int64_t part;
+};
+
+/// Gets the result of \p map that is a constant, where every other result is
+/// the dim of its own position. Nothing when \p map is not such a map.
+[[nodiscard]] auto getPartSelector(mlir::AffineMap map)
+    -> std::optional<PartSelector> {
+  if (map.getNumSymbols() != 0 || map.getNumResults() != map.getNumDims()) {
+    return std::nullopt;
+  }
+  std::optional<PartSelector> selector;
+  for (auto [position, expr] : llvm::enumerate(map.getResults())) {
+    if (auto constant = mlir::dyn_cast<mlir::AffineConstantExpr>(expr)) {
+      if (selector) {
+        return std::nullopt;
+      }
+      selector =
+          PartSelector{static_cast<unsigned>(position), constant.getValue()};
+      continue;
+    }
+    auto dim = mlir::dyn_cast<mlir::AffineDimExpr>(expr);
+    if (!dim || dim.getPosition() != position) {
+      return std::nullopt;
+    }
+  }
+  return selector;
+}
+
+/// The shape of one part of a float conversion, as ktir-split-float-conversions
+/// leaves it: the stick dim split as [slices, K, lanes], the part taking
+/// `lanes` of each slice.
+struct PartShape {
+  /// The number of slices the vectors hold.
+  int64_t slices;
+  /// How many lanes of the wide type a part takes of each slice.
+  int64_t lanes;
+};
+
+/// Gets the shape of a part of type \p part, selected at \p dim of the type
+/// \p whole holding every part. Nothing unless both are static and differ only
+/// in \p dim, which the part has 1 of.
+[[nodiscard]] auto getPartShape(mlir::ShapedType part, mlir::ShapedType whole,
+                                unsigned dim) -> std::optional<PartShape> {
+  if (!part.hasStaticShape() || !whole.hasStaticShape() ||
+      part.getRank() != whole.getRank() || dim >= part.getRank() ||
+      part.getDimSize(dim) != 1) {
+    return std::nullopt;
+  }
+  PartShape shape{1, 1};
+  for (unsigned position = 0; position < part.getRank(); ++position) {
+    if (position == dim) {
+      continue;
+    }
+    if (part.getDimSize(position) != whole.getDimSize(position)) {
+      return std::nullopt;
+    }
+    (position < dim ? shape.slices : shape.lanes) *= part.getDimSize(position);
+  }
+  return shape;
+}
+
+/// Gets the indices [first, first + count) as the i32 attributes a shuffle or a
+/// pack takes.
+[[nodiscard]] auto getLaneIndices(mlir::Builder& builder, int64_t first,
+                                  int64_t count) -> mlir::ArrayAttr {
+  llvm::SmallVector<mlir::Attribute> indices;
+  for (int64_t lane = first; lane < first + count; ++lane) {
+    indices.push_back(builder.getI32IntegerAttr(static_cast<int32_t>(lane)));
+  }
+  return builder.getArrayAttr(indices);
+}
+
+/// Returns true when \p generic_op has one tensor result, only parallel
+/// iterators and an identity map for its result.
+[[nodiscard]] auto isElementwiseOnTensors(mlir::linalg::GenericOp generic_op)
+    -> bool {
+  return generic_op.hasPureTensorSemantics() &&
+         generic_op.getNumResults() == 1 &&
+         generic_op.getNumParallelLoops() == generic_op.getNumLoops() &&
+         generic_op.getMatchingIndexingMap(generic_op.getDpsInitOperand(0))
+             .isIdentity();
+}
+
+/// Pattern to lower one part of a widening float conversion, as
+/// ktir-split-float-conversions leaves it, to the cast and the shuffle the
+/// hardware converts with:
+///
+///   %w = vectorchain.cast %x : vector<64xf16>, vector<64xf32>
+///   %y = vectorchain.shuffle input(%w) {indices = [4h, .., 4h + 3],
+///                                       repetition = 8}
+///          : vector<64xf32>, vector<32xf32>
+///
+/// The conversion stays within each slice of the vector: part h of a slice is
+/// the `lanes` narrow lanes from h * lanes on. The part reads its input at the
+/// constant h of the dim that splits each slice into K parts. The dims before
+/// it count the slices and the dims after it the lanes, so the shapes give
+/// every number the shuffle takes.
+///
+/// Each part casts on its own: the code generator selects the conversion from
+/// a cast and the one shuffle that reads it.
+struct LowerWideningConversionPattern
+    : public mlir::OpRewritePattern<mlir::linalg::GenericOp> {
+  explicit LowerWideningConversionPattern(mlir::MLIRContext* context)
+      : OpRewritePattern(context, /*benefit=*/2) {}
+
+  mlir::LogicalResult matchAndRewrite(
+      mlir::linalg::GenericOp generic_op,
+      mlir::PatternRewriter& rewriter) const override {
+    if (!isElementwiseOnTensors(generic_op) ||
+        generic_op.getNumDpsInputs() != 1) {
+      return rewriter.notifyMatchFailure(generic_op, "not one part");
+    }
+
+    // The body converts its input and nothing else.
+    mlir::Block& body = generic_op.getRegion().front();
+    auto yield_op = mlir::cast<mlir::linalg::YieldOp>(body.getTerminator());
+    auto extf_op = yield_op.getOperand(0).getDefiningOp<mlir::arith::ExtFOp>();
+    if (!extf_op || extf_op.getIn() != body.getArgument(0) ||
+        body.getOperations().size() != 2) {
+      return rewriter.notifyMatchFailure(generic_op, "body is not one extf");
+    }
+
+    const auto selector = getPartSelector(
+        generic_op.getMatchingIndexingMap(generic_op.getDpsInputOperand(0)));
+    if (!selector) {
+      return rewriter.notifyMatchFailure(generic_op, "input selects no part");
+    }
+
+    mlir::Value input = generic_op.getDpsInputs()[0];
+    const auto input_type = mlir::cast<mlir::ShapedType>(input.getType());
+    const auto result_type =
+        mlir::cast<mlir::ShapedType>(generic_op.getResult(0).getType());
+    const auto shape = getPartShape(result_type, input_type, selector->dim);
+    if (!shape || selector->part < 0 ||
+        selector->part >= input_type.getDimSize(selector->dim)) {
+      return rewriter.notifyMatchFailure(generic_op, "not a part of its input");
+    }
+
+    const auto narrow_type = getFlattenedVectorType(input_type);
+    const auto widened_type = mlir::VectorType::get(
+        narrow_type.getShape(), result_type.getElementType());
+    const auto part_type = getFlattenedVectorType(result_type);
+
+    rewriter.setInsertionPoint(generic_op);
+    const auto loc = generic_op.getLoc();
+    auto cast = mlir::vectorchain::CastOp::create(rewriter, loc, widened_type,
+                                                  input, /*mask=*/nullptr,
+                                                  /*dbgName=*/nullptr);
+    auto shuffle = mlir::vectorchain::ShuffleOp::create(
+        rewriter, loc, part_type, cast.getData(),
+        /*variable=*/mlir::ValueRange{}, /*pad=*/mlir::ValueRange{},
+        /*mask=*/nullptr, /*dbgName=*/nullptr,
+        getLaneIndices(rewriter, selector->part * shape->lanes, shape->lanes),
+        rewriter.getI32IntegerAttr(static_cast<int32_t>(shape->slices)));
+    rewriter.replaceOp(generic_op, shuffle.getOutput());
+    return mlir::success();
+  }
+};
+
+/// Pattern to lower a narrowing float conversion, as
+/// ktir-split-float-conversions leaves it, to the casts and the pack the
+/// hardware converts with:
+///
+///   %n0 = vectorchain.cast %y0 : vector<32xf32>, vector<32xf16>
+///   %n1 = vectorchain.cast %y1 : vector<32xf32>, vector<32xf16>
+///   %x  = vectorchain.pack %n0, %n1 {indices = [0, .., 7], repetition = 8}
+///          : vector<32xf16>, vector<32xf16>, vector<64xf16>
+///
+/// Each slice of the result takes `lanes` lanes from the same slice of each
+/// part in turn. The generic says so with one input per part, each read at 0
+/// of the dim that splits a slice into parts, and a body that converts the
+/// input that dim's index picks:
+///
+///   truncf(select(index(dim) == 0, %in0, %in1))
+///
+/// A pack takes two vectors, so this lowers a conversion of two parts.
+struct LowerNarrowingConversionPattern
+    : public mlir::OpRewritePattern<mlir::linalg::GenericOp> {
+  explicit LowerNarrowingConversionPattern(mlir::MLIRContext* context)
+      : OpRewritePattern(context, /*benefit=*/2) {}
+
+  mlir::LogicalResult matchAndRewrite(
+      mlir::linalg::GenericOp generic_op,
+      mlir::PatternRewriter& rewriter) const override {
+    if (!isElementwiseOnTensors(generic_op) ||
+        generic_op.getNumDpsInputs() != 2) {
+      return rewriter.notifyMatchFailure(generic_op, "not two parts");
+    }
+
+    // Every input reads at 0 of the same dim, which the result holds the
+    // parts along.
+    std::optional<unsigned> dim;
+    for (mlir::OpOperand* input : generic_op.getDpsInputOperands()) {
+      const auto selector =
+          getPartSelector(generic_op.getMatchingIndexingMap(input));
+      if (!selector || selector->part != 0 || (dim && *dim != selector->dim)) {
+        return rewriter.notifyMatchFailure(generic_op, "inputs are not parts");
+      }
+      dim = selector->dim;
+    }
+
+    const auto result_type =
+        mlir::cast<mlir::ShapedType>(generic_op.getResult(0).getType());
+    const auto part_type =
+        mlir::cast<mlir::ShapedType>(generic_op.getDpsInputs()[0].getType());
+    const auto shape = getPartShape(part_type, result_type, *dim);
+    if (!shape || result_type.getDimSize(*dim) != 2 ||
+        generic_op.getDpsInputs()[1].getType() != part_type) {
+      return rewriter.notifyMatchFailure(generic_op,
+                                         "result is not the two parts");
+    }
+    if (!isPartSelectingTruncation(generic_op, *dim)) {
+      return rewriter.notifyMatchFailure(
+          generic_op, "body does not convert the part the index picks");
+    }
+
+    const auto wide_type = getFlattenedVectorType(part_type);
+    const auto narrowed_type = mlir::VectorType::get(
+        wide_type.getShape(), result_type.getElementType());
+    const auto narrow_type = getFlattenedVectorType(result_type);
+
+    rewriter.setInsertionPoint(generic_op);
+    const auto loc = generic_op.getLoc();
+    llvm::SmallVector<mlir::Value, 2> narrowed;
+    for (mlir::Value part : generic_op.getDpsInputs()) {
+      narrowed.push_back(mlir::vectorchain::CastOp::create(
+                             rewriter, loc, narrowed_type, part,
+                             /*mask=*/nullptr, /*dbgName=*/nullptr)
+                             .getData());
+    }
+    auto pack = mlir::vectorchain::PackOp::create(
+        rewriter, loc, narrow_type, narrowed[0], narrowed[1],
+        /*mask=*/mlir::Value{}, /*dbgName=*/mlir::StringAttr{},
+        getLaneIndices(rewriter, 0, 2 * shape->lanes),
+        rewriter.getIndexAttr(shape->slices),
+        /*sign_extend=*/rewriter.getBoolAttr(false));
+    rewriter.replaceOp(generic_op, pack.getData());
+    return mlir::success();
+  }
+
+ private:
+  /// Returns true when the body of \p generic_op is exactly
+  /// `truncf(select(index(dim) == 0, %in0, %in1))`.
+  static auto isPartSelectingTruncation(mlir::linalg::GenericOp generic_op,
+                                        unsigned dim) -> bool {
+    mlir::Block& body = generic_op.getRegion().front();
+    auto yield_op = mlir::cast<mlir::linalg::YieldOp>(body.getTerminator());
+    auto truncf_op =
+        yield_op.getOperand(0).getDefiningOp<mlir::arith::TruncFOp>();
+    if (!truncf_op) {
+      return false;
+    }
+    auto select_op = truncf_op.getIn().getDefiningOp<mlir::arith::SelectOp>();
+    if (!select_op || select_op.getTrueValue() != body.getArgument(0) ||
+        select_op.getFalseValue() != body.getArgument(1)) {
+      return false;
+    }
+    auto cmpi_op =
+        select_op.getCondition().getDefiningOp<mlir::arith::CmpIOp>();
+    if (!cmpi_op || cmpi_op.getPredicate() != mlir::arith::CmpIPredicate::eq) {
+      return false;
+    }
+
+    // The index and the zero, in either order.
+    auto is_index = [&](mlir::Value value) {
+      auto index_op = value.getDefiningOp<mlir::linalg::IndexOp>();
+      return index_op && index_op.getDim() == dim;
+    };
+    auto is_zero = [](mlir::Value value) {
+      return mlir::matchPattern(value, mlir::m_Zero());
+    };
+    const bool compares_index =
+        (is_index(cmpi_op.getLhs()) && is_zero(cmpi_op.getRhs())) ||
+        (is_zero(cmpi_op.getLhs()) && is_index(cmpi_op.getRhs()));
+    if (!compares_index) {
+      return false;
+    }
+
+    // Nothing else in the body: a constant of its own is the zero.
+    return llvm::all_of(body.without_terminator(), [&](mlir::Operation& op) {
+      return &op == truncf_op || &op == select_op || &op == cmpi_op ||
+             mlir::isa<mlir::linalg::IndexOp, mlir::arith::ConstantOp>(op);
+    });
+  }
+};
+
 /// Pattern to lower linalg.generic compute operations
 struct LowerLinalgGenericPattern
     : public mlir::OpRewritePattern<mlir::linalg::GenericOp> {
@@ -128,12 +425,27 @@ struct LowerLinalgGenericPattern
       mlir::linalg::GenericOp generic_op,
       mlir::PatternRewriter& rewriter) const override {
     // Buffer-semantics path: init operand is a memref accumulator.
-    if (generic_op.hasPureBufferSemantics())
+    if (generic_op.hasPureBufferSemantics()) {
+      if (containsFloatConversion(generic_op)) {
+        return generic_op->emitError(
+            "float conversion on buffers is not supported");
+      }
       return lowerMemRefGenericOp(generic_op, rewriter);
+    }
 
     if (!generic_op.hasPureTensorSemantics() ||
         generic_op.getNumResults() != 1) {
       return mlir::failure();
+    }
+
+    // A float conversion lowers by the dedicated patterns below, which match it
+    // in the form ktir-split-float-conversions leaves. Anything else that
+    // converts would come here, which ignores the indexing maps that say which
+    // lanes a part converts, so it would lower to a wrong answer.
+    if (containsFloatConversion(generic_op)) {
+      return generic_op->emitError(
+          "float conversion is not in the form ktir-split-float-conversions "
+          "leaves: one linalg.generic per vector of the wide type");
     }
 
     // ReductionLoopExposure and MapReductionPartials run before this pass and
@@ -868,6 +1180,8 @@ struct LowerLinalgFillPattern
 
 void scheduler::populateLinalgLoweringPatterns(
     mlir::RewritePatternSet& patterns, SymbolAllocator& symbols) {
+  patterns.add<LowerWideningConversionPattern, LowerNarrowingConversionPattern>(
+      patterns.getContext());
   patterns.add<LowerLinalgGenericPattern>(patterns.getContext());
   patterns.add<LowerLinalgFillPattern>(patterns.getContext(), symbols);
 }
