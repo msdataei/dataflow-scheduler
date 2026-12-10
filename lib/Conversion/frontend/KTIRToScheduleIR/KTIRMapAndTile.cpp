@@ -51,6 +51,7 @@
 #include "dataflow-scheduler/Conversion/frontend/KTIRToScheduleIR/Passes.h"  // IWYU pragma: keep
 #include "dataflow-scheduler/Dialect/KTDF/KTDF.h"
 #include "dataflow-scheduler/Dialect/KTDF/Utils/DataTransfers.h"
+#include "dataflow-scheduler/Dialect/KTDF/Utils/FloatConversions.h"
 #include "dataflow-scheduler/Dialect/KTDFArch/Analysis/DeviceManager.h"
 #include "dataflow-scheduler/Dialect/KTDFArch/Analysis/Mapping.h"
 #include "dataflow-scheduler/Dialect/KTDFArch/KTDFArch.h"
@@ -129,6 +130,22 @@ struct KTIRMapAndTilePass
   return llvm::success();
 }
 
+/// Gets the element type @p op is vectorized for, given that it produces
+/// @p result_element .
+///
+/// That is the element it produces, except for a conversion between f16 and
+/// f32: the compute unit converts one whole f16 vector at a time, into or from
+/// several f32 ones, so a tile is as many lanes as an f16 vector.
+[[nodiscard]] auto getVectorElementType(mlir::linalg::LinalgOp op,
+                                        mlir::Type result_element)
+    -> mlir::Type {
+  auto generic = llvm::dyn_cast<mlir::linalg::GenericOp>(op.getOperation());
+  if (generic && scheduler::isFloatConversion(generic)) {
+    return mlir::Float16Type::get(op->getContext());
+  }
+  return result_element;
+}
+
 /// Maps @p op to the default compute resource, unless it already is, and
 /// annotates the vector width for @p element_type on it as the vector lanes.
 ///
@@ -170,8 +187,8 @@ auto determineTileSizes(mlir::linalg::LinalgOp op,
          << mlir::OpWithFlags(op, kSkipRegions);
 
   // Map the op to a compute resource, if it isn't already.
-  const auto vector_length =
-      mapToCompute(op, mapping, result_type.getElementType());
+  const auto vector_length = mapToCompute(
+      op, mapping, getVectorElementType(op, result_type.getElementType()));
 
   // The tile-sizes vector must cover every loop dimension (getNumLoops()).
   // Reduction dimensions are skipped (tile size = 0) so the tiling infra does
@@ -687,7 +704,8 @@ void KTIRMapAndTilePass::runOnOperation() {
     }
 
     LDBG() << "mapping nested " << mlir::OpWithFlags(op, kSkipRegions);
-    mapToCompute(op, mapping, result_type.getElementType());
+    mapToCompute(op, mapping,
+                 getVectorElementType(op, result_type.getElementType()));
   }
 
   // Tile all the compute operations and put them into loop nests that feature
