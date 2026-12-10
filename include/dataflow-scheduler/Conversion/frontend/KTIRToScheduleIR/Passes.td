@@ -44,6 +44,13 @@ def KTIRLegalityCheckPass : Pass<"ktir-legality-check", "mlir::ModuleOp"> {
     The orchestration module (the unnamed child of the top-level module), if
     there is one, is not checked: it is not KTIR. Extraction makes it, so it is
     only there when the pipeline runs again on its own output.
+    A conversion between f16 and f32 must be the only op of its
+    linalg.generic, load from one view and store to another, and the views
+    must declare the element arrangement the default compute unit converts
+    in (`dataflow_scheduler.element_arrangement`, see FloatConversions.h).
+    When neither view declares one, the f16 view is assumed to be sequential
+    and the f32 view in the 16→32 arrangement, with a warning. Nothing else may
+    access a view with an arrangement.
   }];
   let constructor = "::scheduler::createKTIRLegalityCheckPass()";
   let dependentDialects = [

@@ -23,9 +23,16 @@
 #include "dataflow-scheduler/Conversion/frontend/KTIRToScheduleIR/Passes.h"
 #include "dataflow-scheduler/Dialect/Dataflow/Dataflow.h"
 #include "dataflow-scheduler/Dialect/KTDF/KTDFDialect.h"
+#include "dataflow-scheduler/Dialect/KTDF/Utils/FloatConversions.h"
+#include "dataflow-scheduler/Dialect/KTDFArch/Analysis/DeviceManager.h"
+#include "dataflow-scheduler/Dialect/KTDFArch/Analysis/Mapping.h"
+#include "dataflow-scheduler/Dialect/KTDFArch/KTDFArchIntrinsics.h"
 #include "dataflow-scheduler/Utils/ProgramModules.h"
 #include "ktir/Dialect/KTDP/KTDP.h"
 #include "ktir/Dialect/SpyreOp/SpyreOpDialect.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/DebugLog.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -97,13 +104,308 @@ namespace {
          mlir::matchPattern(value, mlir::m_Constant());
 }
 
+/// Error for a conversion between f16 and f32 that is not one of its own.
+constexpr llvm::StringLiteral kMixedConversionError =
+    "V1 only supports a conversion between f16 and f32, as the only op of its "
+    "linalg.generic";
+
+/// Determines whether @p op converts between f16 and f32 and does nothing
+/// else: a 'linalg.generic' that isFloatConversion accepts, or an `arith.extf`
+/// or `arith.truncf` of a tensor, which becomes one.
+[[nodiscard]] auto isConversion(mlir::Operation* op) -> bool {
+  if (auto generic = mlir::dyn_cast<mlir::linalg::GenericOp>(op)) {
+    return isFloatConversion(generic);
+  }
+  if (!mlir::isa<mlir::arith::ExtFOp, mlir::arith::TruncFOp>(op)) {
+    return false;
+  }
+  const auto from =
+      mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(0).getType());
+  const auto to =
+      mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+  return from && to &&
+         ((from.getElementType().isF16() && to.getElementType().isF32()) ||
+          (from.getElementType().isF32() && to.getElementType().isF16()));
+}
+
+/// Gets the view @p access_tile is constructed on, if it is constructed on one.
+[[nodiscard]] auto getView(mlir::Value access_tile)
+    -> mlir::ktdp::ConstructMemoryViewOp {
+  auto tile = access_tile.getDefiningOp<mlir::ktdp::ConstructAccessTilesOp>();
+  return tile
+             ? tile.getBase().getDefiningOp<mlir::ktdp::ConstructMemoryViewOp>()
+             : nullptr;
+}
+
+/// The element arrangement of the innermost dim of a view, as far as a
+/// conversion between f16 and f32 is concerned.
+enum class Arrangement { kSequential, kWidening, kNarrowing, kOther };
+
+/// Gets the element arrangement of @p view , which a conversion accesses.
+[[nodiscard]] auto getArrangement(mlir::ktdp::ConstructMemoryViewOp view,
+                                  const FloatConversionLanes& lanes)
+    -> mlir::FailureOr<Arrangement> {
+  // The arrangement repeats with every f16 vector of the innermost dim.
+  const auto sizes = view.getStaticSizes();
+  const auto strides = view.getStaticStrides();
+  if (sizes.empty() || mlir::ShapedType::isDynamic(sizes.back()) ||
+      strides.back() != 1) {
+    return view.emitError(
+        "V1 only supports a conversion between f16 and f32 on views whose "
+        "innermost dim is static and contiguous");
+  }
+  const int64_t width = sizes.back();
+  if (width % lanes.narrow_lanes != 0) {
+    return view.emitError()
+           << "V1 only supports a conversion between f16 and f32 on views "
+              "whose innermost dim is a multiple of "
+           << lanes.narrow_lanes << " elements, found " << width;
+  }
+
+  const auto attr = view->getAttr(kElementArrangementAttrName);
+  if (!attr) {
+    return Arrangement::kSequential;
+  }
+  const auto arrangement = parseElementArrangement(attr);
+  const auto order =
+      arrangement ? getElementOrder(*arrangement, width) : std::nullopt;
+  if (!order) {
+    return view.emitError()
+           << "expected '" << kElementArrangementAttrName
+           << "' to be [stride, count] pairs that place each of the " << width
+           << " elements of the innermost dim once";
+  }
+
+  if (llvm::equal(*order, llvm::seq<int64_t>(0, width))) {
+    return Arrangement::kSequential;
+  }
+  if (*order == getElementOrder(getWideningArrangement(lanes, width), width)) {
+    return Arrangement::kWidening;
+  }
+  if (*order == getElementOrder(getNarrowingArrangement(lanes, width), width)) {
+    return Arrangement::kNarrowing;
+  }
+  return Arrangement::kOther;
+}
+
+/// Checks that @p conversion between the f16 elements of @p narrow_view and
+/// the f32 ones of @p wide_view leaves each element where the views say.
+///
+/// The compute unit puts the f32 elements in the 16→32 arrangement of the f16
+/// ones. So either the f32 view declares that arrangement and the f16 view is
+/// sequential, or the f16 view declares its inverse and the f32 view is
+/// sequential. When neither view declares an arrangement, the f32 view is
+/// assumed to be in the 16→32 one, with a warning.
+[[nodiscard]] auto checkArrangements(
+    mlir::Operation* conversion, mlir::ktdp::ConstructMemoryViewOp narrow_view,
+    mlir::ktdp::ConstructMemoryViewOp wide_view,
+    const FloatConversionLanes& lanes) -> mlir::LogicalResult {
+  const auto narrow = getArrangement(narrow_view, lanes);
+  if (mlir::failed(narrow)) {
+    return mlir::failure();
+  }
+  const auto wide = getArrangement(wide_view, lanes);
+  if (mlir::failed(wide)) {
+    return mlir::failure();
+  }
+  if ((*narrow == Arrangement::kSequential &&
+       *wide == Arrangement::kWidening) ||
+      (*narrow == Arrangement::kNarrowing &&
+       *wide == Arrangement::kSequential)) {
+    return mlir::success();
+  }
+
+  auto* const context = conversion->getContext();
+  const auto widening = getElementArrangementAttr(
+      context,
+      getWideningArrangement(lanes, wide_view.getStaticSizes().back()));
+  if (!narrow_view->hasAttr(kElementArrangementAttrName) &&
+      !wide_view->hasAttr(kElementArrangementAttrName)) {
+    auto diag = conversion->emitWarning()
+                << "neither view of this conversion between f16 and f32 "
+                   "declares '"
+                << kElementArrangementAttrName
+                << "'; assuming the f16 view is sequential and the f32 view "
+                   "has '"
+                << kElementArrangementAttrName << "' = " << widening;
+    diag.attachNote(narrow_view.getLoc()) << "f16 view";
+    diag.attachNote(wide_view.getLoc()) << "f32 view";
+    return mlir::success();
+  }
+
+  const auto narrowing = getElementArrangementAttr(
+      context,
+      getNarrowingArrangement(lanes, narrow_view.getStaticSizes().back()));
+  auto diag = conversion->emitError()
+              << "V1 only supports a conversion between f16 and f32 whose f32 "
+                 "view has '"
+              << kElementArrangementAttrName << "' = " << widening
+              << " and whose f16 view has none, or whose f16 view has '"
+              << kElementArrangementAttrName << "' = " << narrowing
+              << " and whose f32 view has none";
+  diag.attachNote(narrow_view.getLoc()) << "f16 view";
+  diag.attachNote(wide_view.getLoc()) << "f32 view";
+  return diag;
+}
+
+/// Checks that @p conversion loads from one view and stores to others, and
+/// that the arrangements of the views agree with it.
+[[nodiscard]] auto checkConversion(mlir::Operation* conversion,
+                                   const FloatConversionLanes& lanes)
+    -> mlir::LogicalResult {
+  const auto input = mlir::isa<mlir::linalg::GenericOp>(conversion)
+                         ? mlir::cast<mlir::linalg::GenericOp>(conversion)
+                               .getDpsInputs()
+                               .front()
+                         : conversion->getOperand(0);
+  auto load = input.getDefiningOp<mlir::ktdp::LoadOp>();
+  auto source = load ? getView(load.getAccessTile()) : nullptr;
+  if (!source) {
+    return conversion->emitError(
+        "V1 only supports a conversion between f16 and f32 of a tensor "
+        "ktdp.load loads from a ktdp.construct_memory_view");
+  }
+
+  const bool widens =
+      mlir::cast<mlir::ShapedType>(input.getType()).getElementType().isF16();
+  for (auto* const user : conversion->getResult(0).getUsers()) {
+    auto store = mlir::dyn_cast<mlir::ktdp::StoreOp>(user);
+    auto dest = store ? getView(store.getAccessTile()) : nullptr;
+    if (!dest) {
+      return conversion->emitError(
+          "V1 only supports a conversion between f16 and f32 whose result "
+          "ktdp.store stores to a ktdp.construct_memory_view, and nothing "
+          "else uses");
+    }
+    if (mlir::failed(checkArrangements(conversion, widens ? source : dest,
+                                       widens ? dest : source, lanes))) {
+      return mlir::failure();
+    }
+  }
+  return mlir::success();
+}
+
+/// Checks that only conversions between f16 and f32 load from or store to
+/// @p view , which declares an element arrangement.
+///
+/// What any other op computes would not be where the view says.
+[[nodiscard]] auto checkArrangedView(mlir::ktdp::ConstructMemoryViewOp view)
+    -> mlir::LogicalResult {
+  auto reject = [&](mlir::Operation* user) {
+    auto diag = user->emitError()
+                << "V1 only supports a conversion between f16 and f32 "
+                   "accessing a view with '"
+                << kElementArrangementAttrName << "'";
+    diag.attachNote(view.getLoc()) << "view";
+    return diag;
+  };
+
+  for (auto* const view_user : view->getUsers()) {
+    if (!mlir::isa<mlir::ktdp::ConstructAccessTilesOp>(view_user)) {
+      return reject(view_user);
+    }
+    for (auto* const user : view_user->getUsers()) {
+      if (mlir::isa<mlir::ktdp::LoadOp>(user)) {
+        for (auto* const load_user : user->getUsers()) {
+          if (!isConversion(load_user)) {
+            return reject(load_user);
+          }
+        }
+        continue;
+      }
+      auto store = mlir::dyn_cast<mlir::ktdp::StoreOp>(user);
+      if (!store) {
+        return reject(user);
+      }
+      auto* const producer = store.getDataTile().getDefiningOp();
+      if (!producer || !isConversion(producer)) {
+        return reject(store);
+      }
+    }
+  }
+  return mlir::success();
+}
+
 struct KTIRLegalityCheckPass
     : public impl::KTIRLegalityCheckPassBase<KTIRLegalityCheckPass> {
+  /// Gets the lanes the default compute unit converts between f16 and f32
+  /// with, or emits an error.
+  [[nodiscard]] auto getConversionLanes()
+      -> std::optional<FloatConversionLanes> {
+    auto& device = getAnalysis<mlir::ktdf_arch::DefaultDevice>();
+    if (!device) {
+      return std::nullopt;
+    }
+    const mlir::ktdf_arch::Mapping mapping(device.getRef());
+    auto compute = mapping.byKind().getDefaultCompute();
+    if (!compute) {
+      getOperation().emitError("no (unambiguous) default compute resource");
+      return std::nullopt;
+    }
+    auto lanes = getFloatConversionLanes(
+        compute.getFeature<mlir::ktdf_arch::feature::SIMD>(), &getContext());
+    if (!lanes) {
+      compute.emitError(
+          "V1 only supports a conversion between f16 and f32 on a compute "
+          "unit whose SIMD feature declares lanes and lanes_per_slice for "
+          "both, with the same slices per vector and more than one f32 vector "
+          "per f16 one");
+    }
+    return lanes;
+  }
+
+  /// Checks the conversions between f16 and f32 and the views with an element
+  /// arrangement.
+  [[nodiscard]] auto checkConversions(
+      llvm::ArrayRef<mlir::Operation*> conversions,
+      llvm::ArrayRef<mlir::ktdp::ConstructMemoryViewOp> arranged_views)
+      -> mlir::LogicalResult {
+    bool failed = false;
+    for (auto view : arranged_views) {
+      failed |= mlir::failed(checkArrangedView(view));
+    }
+    if (conversions.empty()) {
+      return mlir::failure(failed);
+    }
+
+    const auto lanes = getConversionLanes();
+    if (!lanes) {
+      return mlir::failure();
+    }
+    for (auto* const conversion : conversions) {
+      failed |= mlir::failed(checkConversion(conversion, *lanes));
+    }
+    return mlir::failure(failed);
+  }
+
   void runOnOperation() final {
     if (DisableThisPass) return;
     LDBG(1) << "========= " PASS_NAME " =========";
     mlir::ModuleOp module = getOperation();
     bool failed = false;
+    llvm::SmallVector<mlir::Operation*> conversions;
+    llvm::SmallVector<mlir::ktdp::ConstructMemoryViewOp> arranged_views;
+
+    // Inspects the body of a 'linalg.generic' or 'linalg.reduce': every op
+    // must be a legal body op.
+    auto check_body = [&](mlir::Region& body) -> mlir::LogicalResult {
+      return mlir::failure(
+          body.walk([&](mlir::Operation* inner) -> mlir::WalkResult {
+                if (mlir::isa<mlir::arith::ExtFOp, mlir::arith::TruncFOp>(
+                        inner)) {
+                  inner->emitError(kMixedConversionError);
+                  return mlir::WalkResult::interrupt();
+                }
+                if (!isLegalGenericBodyOp(inner)) {
+                  inner->emitError(
+                      "V1 only supports add/mul/sub compute ops; found "
+                      "unsupported compute op");
+                  return mlir::WalkResult::interrupt();
+                }
+                return mlir::WalkResult::advance();
+              })
+              .wasInterrupted());
+    };
 
     module.walk<mlir::WalkOrder::PreOrder>([&](mlir::Operation* op)
                                                -> mlir::WalkResult {
@@ -149,24 +451,30 @@ struct KTIRLegalityCheckPass
         failed = true;
         return mlir::WalkResult::interrupt();
       }
+      if (auto view = mlir::dyn_cast<mlir::ktdp::ConstructMemoryViewOp>(op);
+          view && view->hasAttr(kElementArrangementAttrName)) {
+        arranged_views.push_back(view);
+        return mlir::WalkResult::advance();
+      }
+
+      // Rule 5: conversions between f16 and f32, checked once all are found.
+      if (isConversion(op)) {
+        conversions.push_back(op);
+        return mlir::WalkResult::skip();
+      }
+      if (mlir::isa<mlir::arith::ExtFOp, mlir::arith::TruncFOp>(op) &&
+          mlir::isa<mlir::RankedTensorType>(op->getOperand(0).getType())) {
+        op->emitError(kMixedConversionError);
+        failed = true;
+        return mlir::WalkResult::interrupt();
+      }
       // Rule 2: compute ops.
       // 2a: named linalg ops (anything in the linalg dialect that is not a
       // generic/yield). Allow add/mul/sub/reduce; reject other named ops.
       if (op->getDialect() ==
           op->getContext()->getLoadedDialect<mlir::linalg::LinalgDialect>()) {
         if (mlir::isa<mlir::linalg::GenericOp>(op)) {
-          // Inspect the generic body: every op must be a legal body op.
-          mlir::WalkResult bodyResult = op->getRegion(0).walk(
-              [&](mlir::Operation* inner) -> mlir::WalkResult {
-                if (!isLegalGenericBodyOp(inner)) {
-                  inner->emitError(
-                      "V1 only supports add/mul/sub compute ops; found "
-                      "unsupported compute op");
-                  return mlir::WalkResult::interrupt();
-                }
-                return mlir::WalkResult::advance();
-              });
-          if (bodyResult.wasInterrupted()) {
+          if (mlir::failed(check_body(op->getRegion(0)))) {
             failed = true;
             return mlir::WalkResult::interrupt();
           }
@@ -189,18 +497,7 @@ struct KTIRLegalityCheckPass
           return mlir::WalkResult::skip();
         }
         if (mlir::isa<mlir::linalg::ReduceOp>(op)) {
-          // Inspect the reduce body: every op must be a legal body op.
-          mlir::WalkResult bodyResult = op->getRegion(0).walk(
-              [&](mlir::Operation* inner) -> mlir::WalkResult {
-                if (!isLegalGenericBodyOp(inner)) {
-                  inner->emitError(
-                      "V1 only supports add/mul/sub compute ops; found "
-                      "unsupported compute op");
-                  return mlir::WalkResult::interrupt();
-                }
-                return mlir::WalkResult::advance();
-              });
-          if (bodyResult.wasInterrupted()) {
+          if (mlir::failed(check_body(op->getRegion(0)))) {
             failed = true;
             return mlir::WalkResult::interrupt();
           }
@@ -217,7 +514,9 @@ struct KTIRLegalityCheckPass
       return mlir::WalkResult::advance();
     });
 
-    if (failed) signalPassFailure();
+    if (failed || mlir::failed(checkConversions(conversions, arranged_views))) {
+      signalPassFailure();
+    }
   }
 };
 

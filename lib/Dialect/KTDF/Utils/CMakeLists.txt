@@ -1,5 +1,6 @@
 add_dataflow_scheduler_library(DataflowSchedulerKTDFUtils
     DataTransfers.cpp
+    FloatConversions.cpp
     Utils.cpp
   
   ADDITIONAL_HEADER_DIRS
